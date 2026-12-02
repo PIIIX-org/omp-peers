@@ -38,9 +38,10 @@ const api = {
 	registerCommand(name: string, command: { handler: (args: string, context: ExtensionContext) => Promise<void> }) {
 		commands.set(name, command.handler);
 	},
-	sendMessage(message: unknown, options?: { triggerTurn?: boolean }) {
+	sendMessage(message: unknown, options?: { triggerTurn?: boolean; deliverAs?: string }) {
 		inbound.push(message);
-		if (options?.triggerTurn) wakes++;
+		// The host's idle aside path starts a turn even when triggerTurn is false.
+		if (options?.triggerTurn || options?.deliverAs === "aside") wakes++;
 	},
 } as unknown as ExtensionAPI;
 
@@ -142,6 +143,7 @@ try {
 	const workerFile = fs.readdirSync(root).find(file => /^p[0-9a-f]{16}\.json$/.test(file) && !file.startsWith(master) && !file.startsWith(other))!;
 	const worker = JSON.parse(fs.readFileSync(path.join(root, workerFile), "utf8"));
 	// Exercise each report through the real inbound socket, including exact attribution/rendering.
+	const reportWakes = wakes;
 	for (const kind of ["DONE", "BLOCKED", "WAITING", "DECISION"]) {
 		const report = reportFor(kind, "Incoming report unit");
 		const ack = await wire(worker.sock, { op: "message", report, from: { id: master, name: "Master" } });
@@ -154,8 +156,44 @@ try {
 			display: true, attribution: "agent",
 		});
 	}
+	assert.equal(wakes, reportWakes + 4, "material reports still wake the recipient");
+	// Run the real Python digest producer through the extension's socket into an idle host.
+	const beforeMetadata = inbound.length, metadataWakes = wakes;
+	claim(worker.id, sessionId);
+	try {
+		const script = String.raw`
+import sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from watch import Watcher
+watcher = Watcher(Path.home(), Path.home() / "metadata-watcher")
+watcher.load()
+watcher.enqueue("metadata-source", "Metadata worker", "turn/metadata-one", "agent_end", "agent loop ended")
+watcher.state["outbox"][0]["queued_at"] = 0
+watcher.deliver({})
+assert watcher.state["outbox"] == [], "acknowledged metadata must leave the durable outbox"
+`;
+		const child = Bun.spawn(["python3", "-c", script], {
+			cwd: path.resolve(import.meta.dir, ".."),
+			env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+			stdout: "pipe", stderr: "pipe", timeout: 10_000,
+		});
+		const [code, output, error] = await Promise.all([
+			child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+		]);
+		assert.equal(code, 0, output + error);
+		assert.equal(inbound.length, beforeMetadata + 1, "metadata must still reach the recipient");
+		assert(JSON.stringify(inbound.at(-1)).includes("PEER_COMPLETION_WATCHER"));
+		assert.equal(wakes, metadataWakes, "a metadata digest must not start a model turn");
+	} finally {
+		claim(master, "master-session");
+	}
 	const invalid = [
 		...["DONE", "BLOCKED", "WAITING", "DECISION"].map(kind => ({ report: { kind, unit: "Valid unit" } })),
+		{ text: "Metadata flag must be boolean", notificationOnly: "true" },
+		{ report: reportFor("DONE", "Completed report unit"), notificationOnly: true },
+		{ text: "Dispatched work must not be hidden as metadata", dependency: true, notificationOnly: true },
+		{ text: "Event work must not be hidden as metadata", event: {}, notificationOnly: true },
 		{ report: "DONE", text: "Legacy marker body" },
 		{ report: reportFor("DONE", "Nospacehumanreadableprose") },
 		{ report: reportFor("DONE", " \t ") },

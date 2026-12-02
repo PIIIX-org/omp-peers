@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Watcher metadata delivery
+
+- Queue completion-watcher digests for the master's next ordinary turn without starting an autonomous model turn. Metadata still reaches the recipient and retains acknowledged outbox delivery, pause/refusal gates and deduplication. Ordinary messages and material reports keep their existing immediate delivery; notification-only messages cannot carry reports or dispatched work.
+
 ### FIFO-safe writes
 
 - A FIFO a same-user process plants at the notifications journal no longer blocks a session: the journal is opened `O_NONBLOCK` and only a regular file is written. The registry, master-claim and session-metadata files are written through a temp file with a random name created `O_EXCL` (no pre-placed FIFO or symlink), written in full and renamed, and removed again if anything fails.
