@@ -7,6 +7,7 @@ import { FEATURES } from "../../lib/features";
 import { assignTask, board, boardFile, clearEntry, formatAge, isPrunable, isStale, pruneConfig, recordReport, setStatus, staleConfig, type BoardState, type BoardStatus } from "../../lib/features/board";
 import type { FeatureHost, PeerView } from "../../lib/features/host";
 import type { Report } from "../../lib/reports";
+import { stablePeerId } from "../../lib/identity";
 import { stateRoot } from "../../lib/features/store";
 
 const MASTER = "p00000000000000aa";
@@ -25,6 +26,9 @@ beforeEach(() => {
 	now = T0;
 	listed = 0;
 	live = [{ id: MASTER, name: "master" }, { id: A, name: "worker-a" }, { id: B, name: "worker-b" }];
+	const registry = path.join(home, ".omp", "run", "peers");
+	fs.mkdirSync(registry, { recursive: true, mode: 0o700 });
+	for (const peer of live) fs.writeFileSync(path.join(registry, `${peer.id}.json`), JSON.stringify({ id: peer.id, pid: process.pid }), { mode: 0o600 });
 });
 afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
@@ -433,16 +437,55 @@ describe("auto-prune of old finished entries", () => {
 		putConfig({ maxEntries: 10, pruneDays: 0 });
 		putBoard([...Array.from({ length: 8 }, (_, i) => ({ session: sid(i + 1), status: "blocked" as BoardStatus, updatedAt: T0 })), { session: sid(30), status: "unknown", updatedAt: T0 }, { session: sid(31), status: "done", updatedAt: T0 + 5 }]);
 		const h = master();
-		const broken: FeatureHost = { ...h, peers: async () => { throw new Error("registry unreadable"); } };
-		await recordReport(broken, done, { id: A, name: "worker-a" });
+		const unreadable = path.join(home, ".omp", "run", "peers", `${sid(32)}.json`);
+		fs.writeFileSync(unreadable, "{broken", { mode: 0o600 });
+		await recordReport(h, done, { id: A, name: "worker-a" });
 		// Only the finished entry was a candidate: the unknown one might belong to a running session.
 		expect(stored().entries.map(e => e.session)).toContain(sid(30));
 		expect(stored().entries.map(e => e.session)).not.toContain(sid(31));
 		expect(entry(A)).toMatchObject({ status: "done" });
+		fs.rmSync(unreadable);
 		await recordReport(h, done, { id: B, name: "worker-b" });
 		expect(stored().entries.map(e => e.session)).not.toContain(sid(30)); // running registry readable: unknown + not running is prunable
 		expect(stored().entries).toHaveLength(10);
 	});
+
+	for (const writer of ["assign", "set", "report"] as const) {
+		for (const fault of ["directory", "row"] as const) {
+			test(`${writer} preserves unknown entries when the real registry ${fault} is unreadable`, async () => {
+				now = T0 + 30 * DAY;
+				putBoard([{ session: sid(30), status: "unknown", updatedAt: T0 }, { session: sid(31), status: "done", updatedAt: T0 }, { session: A, status: "assigned", updatedAt: T0 }]);
+				const registry = path.join(home, ".omp", "run", "peers");
+				if (fault === "directory") {
+					fs.renameSync(registry, `${registry}.saved`);
+					fs.writeFileSync(registry, "not a directory", { mode: 0o600 });
+				} else fs.writeFileSync(path.join(registry, `${sid(30)}.json`), "{broken", { mode: 0o600 });
+				const h = { ...master(), peers: async () => [] };
+				if (writer === "assign") await ok(assignTask(h, A, "next job"));
+				else if (writer === "set") await ok(setStatus(h, A, "in-progress"));
+				else await recordReport(h, done, { id: A, name: "worker-a" });
+				expect(stored().entries.map(e => e.session)).toContain(sid(30));
+				expect(stored().entries.map(e => e.session)).not.toContain(sid(31));
+			});
+		}
+
+		test(`${writer} keeps a live logical session omitted from canonical routing`, async () => {
+			now = T0 + 30 * DAY;
+			const sessionId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
+			const worker = stablePeerId(sessionId);
+			const registry = path.join(home, ".omp", "run", "peers");
+			for (const id of ["p111111", "p222222"]) {
+				fs.writeFileSync(path.join(registry, `${id}.json`), JSON.stringify({ id, pid: process.pid, sessionId, name: "worker", inbound: "refuse", sock: path.join(registry, `${id}.sock`) }), { mode: 0o600 });
+			}
+			putBoard([{ session: worker, status: "unknown", updatedAt: T0 }, { session: sid(31), status: "done", updatedAt: T0 }, { session: A, status: "assigned", updatedAt: T0 }]);
+			const h = { ...master(), peers: async () => [] };
+			if (writer === "assign") await ok(assignTask(h, A, "next job"));
+			else if (writer === "set") await ok(setStatus(h, A, "in-progress"));
+			else await recordReport(h, done, { id: A, name: "worker-a" });
+			expect(stored().entries.map(e => e.session)).toContain(worker);
+			expect(stored().entries.map(e => e.session)).not.toContain(sid(31));
+		});
+	}
 
 	test("the cap and the age come from peers.json board.maxEntries and board.pruneDays; bad values fall back with a warning", () => {
 		expect(pruneConfig(home)).toEqual({ maxEntries: 200, pruneDays: 7, warnings: [] });

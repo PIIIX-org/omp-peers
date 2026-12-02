@@ -9,8 +9,10 @@
  * Writers are not authenticated: `updatedBy` is the id the writer claimed (a report's `from`), and
  * every rendering says "claimed by".
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Report } from "../reports";
+import { stablePeerId } from "../identity";
 import type { FeatureHost, PeerView } from "./host";
 import type { Feature } from "./index";
 import { looksLikeSecret as screenText } from "./secrets";
@@ -249,6 +251,36 @@ function upsert(entries: BoardEntry[], entry: BoardEntry): BoardEntry[] {
 	return entries.some(e => e.session === entry.session) ? entries.map(e => (e.session === entry.session ? entry : e)) : [...entries, entry];
 }
 
+/**
+ * A read-only liveness census, not the canonical routing roster: refusing duplicate aliases still
+ * keep their logical session alive. Any unreadable row or directory leaves absence unproven.
+ */
+function runningSessions(home: string): ReadonlySet<string> | undefined {
+	try {
+		const root = path.join(home, ".omp", "run", "peers");
+		const running = new Set<string>();
+		for (const file of fs.readdirSync(root)) {
+			const id = file.endsWith(".json") ? file.slice(0, -5) : "";
+			if (!PEER_ID_RE.test(id)) continue;
+			const info = JSON.parse(readRegularFile(path.join(root, file))) as { id?: unknown; pid?: unknown; sessionId?: unknown };
+			if (!info || info.id !== id || typeof info.pid !== "number" || !Number.isInteger(info.pid) || info.pid <= 0 || info.pid > 2_147_483_647 ||
+				(info.sessionId !== undefined && typeof info.sessionId !== "string")) return undefined;
+			try {
+				process.kill(info.pid, 0);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "ESRCH") continue;
+				if (code !== "EPERM") return undefined;
+			}
+			running.add(id);
+			if (typeof info.sessionId === "string" && info.sessionId) running.add(stablePeerId(info.sessionId));
+		}
+		return running;
+	} catch {
+		return undefined;
+	}
+}
+
 /** The entries that remain after pruning for a write to `incoming`, and how many were dropped. */
 function pruned(entries: BoardEntry[], config: PruneConfig, incoming: string, now: number, running: ReadonlySet<string> | undefined): { entries: BoardEntry[]; dropped: number } {
 	const drop = new Set(pruneCandidates(entries, { now, running, maxEntries: config.maxEntries, pruneDays: config.pruneDays, incoming }));
@@ -271,7 +303,7 @@ export async function assignTask(host: FeatureHost, spec: string, rawTask: strin
 	const updatedAt = host.now();
 	const updatedBy = host.self().id;
 	const config = pruneConfig(host.home);
-	const running = new Set(live.map(peer => peer.id));
+	const running = runningSessions(host.home);
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
 		const kept = pruned(current.entries, config, id, updatedAt, running);
@@ -300,7 +332,7 @@ export async function setStatus(host: FeatureHost, spec: string, status: string,
 	const liveName = cleanName(live.find(peer => peer.id === id)?.name);
 	const updatedAt = host.now();
 	const config = pruneConfig(host.home);
-	const running = new Set(live.map(peer => peer.id));
+	const running = runningSessions(host.home);
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
 		if (!existing) return { result: { ok: false, error: `no board entry for ${id}; assign it a task first` } };
@@ -339,12 +371,7 @@ export async function recordReport(host: FeatureHost, report: Report, from: { id
 	const config = pruneConfig(host.home);
 	// An unusable setting must not silently change what is pruned: tell the receiving session (once per recorded report).
 	for (const warning of config.warnings) host.notify(`board: ${warning}`);
-	let running: Set<string> | undefined;
-	try {
-		running = new Set((await host.peers()).map(peer => peer.id));
-	} catch {
-		running = undefined; // liveness unknown: only finished entries may be pruned
-	}
+	const running = runningSessions(host.home);
 	await updateState<BoardState, void>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === from.id);
 		const kept = pruned(current.entries, config, from.id, updatedAt, running);
