@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 PIIIX-org contributors
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import { FEATURES } from "../../lib/features";
 import { assignTask, board, boardFile, clearEntry, formatAge, isPrunable, isStale, pruneConfig, recordReport, setStatus, staleConfig, type BoardState, type BoardStatus } from "../../lib/features/board";
 import type { FeatureHost, PeerView } from "../../lib/features/host";
@@ -468,6 +469,44 @@ describe("auto-prune of old finished entries", () => {
 				expect(stored().entries.map(e => e.session)).not.toContain(sid(31));
 			});
 		}
+
+		test(`${writer} observes sessions published while waiting for the board lock`, async () => {
+			now = T0 + 30 * DAY;
+			putBoard([{ session: sid(30), status: "unknown", updatedAt: T0 }, { session: sid(31), status: "done", updatedAt: T0 }, { session: A, status: "assigned", updatedAt: T0 }]);
+			const lockPath = `${boardFile(home)}.lock`;
+			const held = FileLock.tryAcquire(lockPath);
+			let released = false;
+			let operation: Promise<unknown> | undefined;
+			try {
+				expect(held.acquired).toBe(true);
+				const attempted = Promise.withResolvers<void>();
+				const tryAcquire = FileLock.tryAcquire;
+				const spy = spyOn(FileLock, "tryAcquire").mockImplementation((file: string) => {
+					const lock = tryAcquire.call(FileLock, file);
+					if (file === lockPath && !lock.acquired) attempted.resolve();
+					return lock;
+				});
+				try {
+					const h = master();
+					operation = writer === "assign" ? ok(assignTask(h, A, "next job"))
+						: writer === "set" ? ok(setStatus(h, A, "in-progress"))
+						: recordReport(h, done, { id: A, name: "worker-a" });
+					await Promise.race([attempted.promise, operation.then(() => { throw new Error("write finished before the lock attempt"); })]);
+					const registry = path.join(home, ".omp", "run", "peers");
+					fs.writeFileSync(path.join(registry, `${sid(30)}.json`), JSON.stringify({ id: sid(30), pid: process.pid }), { mode: 0o600 });
+					held.release();
+					released = true;
+					await operation;
+					expect(stored().entries.map(e => e.session)).toContain(sid(30));
+					expect(stored().entries.map(e => e.session)).not.toContain(sid(31));
+				} finally {
+					spy.mockRestore();
+				}
+			} finally {
+				if (!released) held.release();
+				if (operation) await operation.catch(() => {});
+			}
+		});
 
 		test(`${writer} keeps a live logical session omitted from canonical routing`, async () => {
 			now = T0 + 30 * DAY;

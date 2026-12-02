@@ -303,9 +303,9 @@ export async function assignTask(host: FeatureHost, spec: string, rawTask: strin
 	const updatedAt = host.now();
 	const updatedBy = host.self().id;
 	const config = pruneConfig(host.home);
-	const running = runningSessions(host.home);
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
+		const running = runningSessions(host.home);
 		const kept = pruned(current.entries, config, id, updatedAt, running);
 		if (!existing && kept.entries.length >= config.maxEntries) return { result: { ok: false, error: fullMessage(config.maxEntries), ...withWarnings(config) } };
 		const entry: BoardEntry = { session: id, name: name || existing?.name || "", task: text, status: "assigned", source: "assignment", updatedAt, updatedBy };
@@ -332,10 +332,10 @@ export async function setStatus(host: FeatureHost, spec: string, status: string,
 	const liveName = cleanName(live.find(peer => peer.id === id)?.name);
 	const updatedAt = host.now();
 	const config = pruneConfig(host.home);
-	const running = runningSessions(host.home);
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
 		if (!existing) return { result: { ok: false, error: `no board entry for ${id}; assign it a task first` } };
+		const running = runningSessions(host.home);
 		const kept = pruned(current.entries, config, id, updatedAt, running);
 		const entry: BoardEntry = { ...existing, name: liveName || existing.name, status: next as BoardStatus, source: "assignment", updatedAt, updatedBy: self.id };
 		// A note describes one status; a new status starts without the previous note.
@@ -371,9 +371,9 @@ export async function recordReport(host: FeatureHost, report: Report, from: { id
 	const config = pruneConfig(host.home);
 	// An unusable setting must not silently change what is pruned: tell the receiving session (once per recorded report).
 	for (const warning of config.warnings) host.notify(`board: ${warning}`);
-	const running = runningSessions(host.home);
 	await updateState<BoardState, void>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === from.id);
+		const running = runningSessions(host.home);
 		const kept = pruned(current.entries, config, from.id, updatedAt, running);
 		if (!existing && kept.entries.length >= config.maxEntries) throw new Error(`${fullMessage(config.maxEntries)}; report from ${from.id} not recorded`);
 		const entry: BoardEntry = {
