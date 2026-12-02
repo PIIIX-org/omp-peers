@@ -107,9 +107,10 @@ export function safeName(raw: string): string {
 }
 
 const HEADER_WORDS = ["message", "from", "peer", "session"];
-const HEADER_PATTERN = new RegExp(`(?:^| )9*${HEADER_WORDS.map(word => [...word].join("9*")).join("(?: +|9+)+")}9*(?: |$)`);
-// 9 represents a format character; real digits remain identifier characters but cannot impersonate it.
-const hasHeaderWords = (text: string): boolean => HEADER_PATTERN.test(foldTokens(text.replace(/\p{Nd}/gu, "0").replace(/\p{Cf}/gu, "9")).join(" "));
+const HEADER_PATTERN = new RegExp(`(?:^| |8)[89]*${HEADER_WORDS.map(word => [...word].join("[89]*")).join("[ 89]+")}[89]*(?: |8|$)`);
+// 8 represents a bracket and 9 a format character. Normalize before replacing digits so compatibility digits cannot impersonate either.
+// Collapse each marker run, retaining whether it contains a bracket, so a long run cannot cause repeated boundary scans.
+const hasHeaderWords = (text: string): boolean => HEADER_PATTERN.test(foldTokens(text.normalize("NFKD").replace(/\p{Nd}/gu, "0").replace(/[[\]]/g, "8").replace(/\p{Cf}/gu, "9")).join(" ").replace(/[89]+/g, run => run.includes("8") ? "8" : "9"));
 /** `[external event`, the delivery prefix of the events feature, with any run of `[` allowed between its letters (squashed text keeps only `[`, letters and digits). */
 const EVENT_PREFIX = new RegExp(`\\[${[..."externalevent"].join("\\[*")}`);
 
@@ -118,9 +119,8 @@ const EVENT_PREFIX = new RegExp(`\\[${[..."externalevent"].join("\\[*")}`);
  * header's words `Message from peer session` in order, or the events delivery prefix `[external event`. Tolerated: any case,
  * spacing, punctuation; zero-width, soft-hyphen and other format characters; full-width forms, accents and look-alike letters
  * (Cyrillic, Greek, dotless i); markdown or HTML that renders to the words (`p[e]()er`, `[peer](url)`, `pe<i></i>er`); and stray
- * brackets anywhere inside or between the words (`[Mes[sage from peer session`). The text is folded in several ways: as written,
- * with markdown rendered as plain text, format characters independently ignored or treated as separators, and brackets kept,
- * deleted or turned to spaces. Words are matched whole, so identifiers such as
+ * brackets anywhere inside or between the words (`[Mes[sage from peer session`). The text is folded as written and with markdown
+ * rendered as plain text; format characters and brackets are independently ignored or treated as separators. Words are matched whole, so identifiers such as
  * `message_from_peer_session_count` or `messageFromPeerSession` are not the header; prose that contains the four words in a row is
  * refused too. The text that is sent or delivered is always the original.
  */
@@ -128,7 +128,7 @@ export function hasPeerMessageMarker(text: string): boolean {
 	const bare = text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
 	for (const base of [bare, neutralize(bare)]) {
 		if (EVENT_PREFIX.test(foldAll(base))) return true;
-		for (const form of [base, base.replace(/[[\]］［]/g, ""), base.replace(/[[\]］［]/g, " ")]) if (hasHeaderWords(form)) return true;
+		if (hasHeaderWords(base)) return true;
 	}
 	return false;
 }
