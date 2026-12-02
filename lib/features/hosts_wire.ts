@@ -107,7 +107,9 @@ export function safeName(raw: string): string {
 }
 
 const HEADER_WORDS = ["message", "from", "peer", "session"];
-const hasHeaderWords = (tokens: string[]): boolean => tokens.some((_, i) => HEADER_WORDS.every((word, k) => tokens[i + k] === word));
+const HEADER_PATTERN = new RegExp(`(?:^| )9*${HEADER_WORDS.map(word => [...word].join("9*")).join("(?: +|9+)+")}9*(?: |$)`);
+// 9 represents a format character; real digits remain identifier characters but cannot impersonate it.
+const hasHeaderWords = (text: string): boolean => HEADER_PATTERN.test(foldTokens(text.replace(/\p{Nd}/gu, "0").replace(/\p{Cf}/gu, "9")).join(" "));
 /** `[external event`, the delivery prefix of the events feature, with any run of `[` allowed between its letters (squashed text keeps only `[`, letters and digits). */
 const EVENT_PREFIX = new RegExp(`\\[${[..."externalevent"].join("\\[*")}`);
 
@@ -117,18 +119,16 @@ const EVENT_PREFIX = new RegExp(`\\[${[..."externalevent"].join("\\[*")}`);
  * spacing, punctuation; zero-width, soft-hyphen and other format characters; full-width forms, accents and look-alike letters
  * (Cyrillic, Greek, dotless i); markdown or HTML that renders to the words (`p[e]()er`, `[peer](url)`, `pe<i></i>er`); and stray
  * brackets anywhere inside or between the words (`[Mes[sage from peer session`). The text is folded in several ways: as written,
- * with markdown rendered as plain text, and with format characters deleted (they join letters) or turned to spaces (they separate
- * words), brackets kept, deleted or turned to spaces. Words are matched whole, so identifiers such as
+ * with markdown rendered as plain text, format characters independently ignored or treated as separators, and brackets kept,
+ * deleted or turned to spaces. Words are matched whole, so identifiers such as
  * `message_from_peer_session_count` or `messageFromPeerSession` are not the header; prose that contains the four words in a row is
  * refused too. The text that is sent or delivered is always the original.
  */
 export function hasPeerMessageMarker(text: string): boolean {
 	const bare = text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
-	for (const variant of [bare.replace(/\p{Cf}/gu, ""), bare.replace(/\p{Cf}/gu, " ")]) {
-		for (const base of [variant, neutralize(variant)]) {
-			if (EVENT_PREFIX.test(foldAll(base))) return true;
-			for (const form of [base, base.replace(/[[\]］［]/g, ""), base.replace(/[[\]］［]/g, " ")]) if (hasHeaderWords(foldTokens(form))) return true;
-		}
+	for (const base of [bare, neutralize(bare)]) {
+		if (EVENT_PREFIX.test(foldAll(base))) return true;
+		for (const form of [base, base.replace(/[[\]］［]/g, ""), base.replace(/[[\]］［]/g, " ")]) if (hasHeaderWords(form)) return true;
 	}
 	return false;
 }

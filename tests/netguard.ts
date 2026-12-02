@@ -15,9 +15,9 @@
  * Child processes: Bun.spawn and Bun.spawnSync are wrapped, and every node:child_process API (spawn, exec, execFile,
  * fork and their sync forms) funnels through them, including named imports. A program whose basename is ssh, scp, sftp,
  * rsync, curl, wget, nc, ncat, telnet or git (also when run via `sh -c "..."`) is refused, git outright since its network
- * subcommands are not told apart. The only exceptions (see isFixtureProgram): a program inside this tests directory, or a text
- * script (`#!`, no NUL byte) with the exact line `# omp-peers netguard fake` in its first 512 bytes, which the test helpers write
- * into their fake `ssh`. A copied real binary never passes, wherever it sits. A child `bun` (process.execPath) without
+ * subcommands are not told apart. The only exception (see isFixtureProgram) is a text script (`#!`, no NUL byte)
+ * with the exact line `# omp-peers netguard fake` in its first 512 bytes, which the test helpers write into their fake
+ * `ssh`. A copied real binary never passes, wherever it sits. A child `bun` (process.execPath) without
  * `--preload` gets `--preload <this file>` so it is guarded too.
  *
  * Refusals are loud even when the caller swallows the error: see tests/netguard_policy.ts (violation log, stderr line).
@@ -105,7 +105,7 @@ function resolveProgram(program: string, cwd: string, searchPath: string | undef
 	return undefined;
 }
 
-/** Exception for fixtures (tests/netguard_policy.ts `isAllowedFake`): a program inside the tests directory or a marked fake script. */
+/** Exception for fixtures (tests/netguard_policy.ts `isAllowedFake`): a marked fake script. */
 function isFixtureProgram(resolved: string | undefined): boolean {
 	return resolved !== undefined && isAllowedFake(resolved);
 }

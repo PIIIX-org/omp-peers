@@ -277,6 +277,20 @@ describe("child processes", () => {
 		}
 	});
 
+	test("a copied executable under tests is refused without running it", async () => {
+		const dir = freshDir(path.join(import.meta.dir, "netguard-copy-"));
+		try {
+			const file = path.join(dir, "ssh");
+			writeFileSync(file, readFileSync(Bun.which("true") ?? "/usr/bin/true"), { mode: 0o755, flag: "wx" });
+			expect(await refusedOnce(() => Bun.spawnSync([file]))).toMatch(REFUSED_PROGRAM);
+			const fake = path.join(dir, "curl");
+			writeFileSync(fake, fakeScript("echo isolated-fixture"), { mode: 0o755, flag: "wx" });
+			expect(Bun.spawnSync([fake]).stdout.toString().trim()).toBe("isolated-fixture");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("a script is a fake only with the exact marker line near its top and a #! start; the genuine fake is allowed", async () => {
 		const dir = freshDir("/tmp/opx-");
 		try {

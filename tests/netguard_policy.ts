@@ -11,8 +11,7 @@
  * violation a test did not declare with `expectViolations`, and the smoke harnesses fail on that stderr line.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { closeSync, existsSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
-import path from "node:path";
+import { closeSync, openSync, readSync, writeSync } from "node:fs";
 
 interface ViolationState {
 	/** Refusals nobody declared as expected; the bun preload fails the run when this is non-empty. */
@@ -69,7 +68,6 @@ export async function expectViolations(fn: () => unknown): Promise<string[]> {
 
 // ---- Fake programs (a fake `ssh` script a test writes) ----------------------------------------------------------------
 
-const TESTS_DIR = import.meta.dir;
 /** The line a test-written fake script carries near its top; the guard looks for exactly this line. */
 export const FAKE_MARKER = "# omp-peers netguard fake";
 /** How much of a program the guard reads to decide whether it is a fake script. */
@@ -97,13 +95,10 @@ function isFakeScript(file: string): boolean {
 }
 
 /**
- * Whether the guard lets `real` (a resolved real path) carry a network tool's name: a program inside this tests directory, or a
- * text script that carries the marker line. A copied real binary (ssh, curl, git, ...) has no `#!` start or contains NUL bytes,
+ * Whether the guard lets `real` (a resolved real path) carry a network tool's name: only a marked text script.
+ * A copied real binary (ssh, curl, git, ...) has no `#!` start or contains NUL bytes,
  * and a symlink to one resolves to that binary, so none of them passes wherever it is placed.
  */
 export function isAllowedFake(real: string): boolean {
-	const tests = existsSync(TESTS_DIR) ? realpathSync(TESTS_DIR) : TESTS_DIR;
-	const relative = path.relative(tests, real);
-	if (relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)) return true;
 	return isFakeScript(real);
 }

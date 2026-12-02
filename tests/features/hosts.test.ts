@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import { FEATURES } from "../../lib/features";
 import type { FeatureHost } from "../../lib/features/host";
 import {
@@ -464,7 +465,7 @@ describe("msg", () => {
 			"[Message from peer sess\u200Bion", "[Message from peer ses\u00ADsion", "[Mess\u2060age from peer session", "[Message\uFEFF from peer session",
 			"\uFF3BMessage from peer session", "［Ｍｅｓｓａｇｅ　ｆｒｏｍ　ｐｅｅｒ　ｓｅｓｓｉｏｎ", "[Méssagé from peer session", "[Messаge from peer sеssion", // Cyrillic а and е
 			"[Μessage from peer session", "[Мessage from peer session", // Greek and Cyrillic capital M
-			"[Message from peer session\u200B\u200B", "[M\u200De\u200Cssage fr\u200Bom p\u200Beer s\u200Bession",
+			"[Message from peer session\u200B\u200B", "[M\u200De\u200Cssage fr\u200Bom p\u200Beer s\u200Bession", '[Message\u200Bfrom peer sess\u200Bion "x" (p123456)]',
 		];
 		for (const variant of disguised) {
 			expect(hasPeerMessageMarker(variant), JSON.stringify(variant)).toBe(true);
@@ -639,6 +640,103 @@ describe("retry, breaker and rate limit", () => {
 		expect(await say("sessions alpha")).toBe("no sessions on alpha");
 		expect(readRuntime(home, "alpha")).toMatchObject({ failures: 0 });
 		expect(readRuntime(home, "alpha").coolUntil).toBeUndefined();
+	});
+
+	test("only one recovery probe is in flight, and an abandoned probe expires without a stale completion resetting its successor", async () => {
+		await pinned();
+		script.push(failed(255), failed(255), failed(255));
+		await say("sessions alpha");
+		await say("sessions alpha");
+		clock += COOLDOWN_MS;
+		const started = Promise.withResolvers<void>();
+		const first = Promise.withResolvers<RunResult>();
+		const secondStarted = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<RunResult>();
+		let calls = 0;
+		const pendingFeature = createHosts({ ...deps, run: async () => {
+			calls++;
+			if (calls === 1) { started.resolve(); return first.promise; }
+			secondStarted.resolve();
+			return second.promise;
+		} });
+		const invoke = () => pendingFeature.command(["sessions", "alpha"], host());
+		const oldProbe = invoke();
+		await started.promise;
+		expect(await invoke()).toBe("not sent: host recovery probe in progress");
+		expect(calls).toBe(1);
+		clock += REQUEST_TIMEOUT_MS;
+		const newProbe = invoke();
+		await secondStarted.promise;
+		first.resolve({ exitCode: 255, stdout: "", stderr: "Permission denied", timedOut: false, overflow: false, spawnFailed: false });
+		await oldProbe;
+		expect(await invoke()).toBe("not sent: host recovery probe in progress");
+		expect(calls).toBe(2);
+		second.resolve({ exitCode: 255, stdout: "", stderr: "Permission denied", timedOut: false, overflow: false, spawnFailed: false });
+		await newProbe;
+		expect(readRuntime(home, "alpha").coolUntil).toBe(clock + COOLDOWN_MS);
+	});
+
+	test("a removed host's in-flight completion cannot resurrect its row or displace a replacement's counters", async () => {
+		for (let i = 0; i < MAX_HOSTS; i++) expect(await say(`add h${i} box${i}`)).toContain("added host");
+		fs.writeFileSync(runtimeFile(home), JSON.stringify({ version: 1, hosts: Array.from({ length: MAX_HOSTS }, (_, i) => ({ name: `h${i}`, failures: 1, sends: [NOW] })) }));
+		const started = Promise.withResolvers<void>();
+		const result = Promise.withResolvers<RunResult>();
+		const pendingFeature = createHosts({ ...deps, run: async () => { started.resolve(); return result.promise; } });
+		const pending = pendingFeature.command(["test", "h0"], host());
+		await started.promise;
+		expect(await say("remove h0")).toContain("removed host");
+		expect(await say("add replacement newbox")).toContain("added host");
+		result.resolve({ exitCode: 255, stdout: "", stderr: "Permission denied", timedOut: false, overflow: false, spawnFailed: false });
+		await pending;
+		script.push(failed(255, "Permission denied"));
+		expect(await say("test replacement")).toContain("permission denied");
+		expect(readRuntime(home, "replacement")).toMatchObject({ failures: 1, sends: [NOW] });
+		expect(readRuntime(home, "h1")).toMatchObject({ failures: 1, sends: [NOW] });
+		const stored = JSON.parse(fs.readFileSync(runtimeFile(home), "utf8"));
+		expect(stored.hosts).toHaveLength(MAX_HOSTS);
+		expect(stored.hosts.some((entry: { name: string }) => entry.name === "h0")).toBe(false);
+	});
+
+	test("remove cleanup serializes a same-name re-add and preserves its reservation", async () => {
+		await pinned();
+		const removedFromConfig = Promise.withResolvers<void>();
+		const continueRemoval = Promise.withResolvers<void>();
+		const pausedFeature = createHosts({ ...deps, afterRemoveForTests: async () => {
+			removedFromConfig.resolve();
+			await continueRemoval.promise;
+		} });
+		const removing = pausedFeature.command(["remove", "alpha"], host());
+		let adding: Promise<string> | undefined;
+		try {
+			expect(await Promise.race([removedFromConfig.promise.then(() => true), removing.then(() => false)])).toBe(true);
+			expect(readHosts(home).some(entry => entry.name === "alpha")).toBe(false);
+			const coordination = FileLock.tryAcquire(`${hostsFile(home)}.runtime.lock`);
+			const acquired = coordination.acquired;
+			if (acquired) coordination.release();
+			expect(acquired).toBe(false);
+			adding = say("add alpha newbox");
+		} finally {
+			continueRemoval.resolve();
+			await Promise.all([removing, ...(adding ? [adding] : [])]);
+		}
+		expect(await removing).toContain("removed host");
+		expect(await adding).toContain("added host");
+		script.push(failed(255, "Permission denied"));
+		expect(await say("test alpha")).toContain("permission denied");
+		expect(readRuntime(home, "alpha")).toMatchObject({ failures: 1, sends: [NOW] });
+	});
+
+	test("orphan runtime rows are pruned before reserving at capacity", async () => {
+		for (let i = 0; i < MAX_HOSTS; i++) expect(await say(`add h${i} box${i}`)).toContain("added host");
+		fs.writeFileSync(runtimeFile(home), JSON.stringify({ version: 1, hosts: [
+			...Array.from({ length: MAX_HOSTS - 1 }, (_, i) => ({ name: `h${i}`, failures: 1, sends: [NOW] })),
+			{ name: "orphan", failures: 0, sends: [] },
+		] }));
+		script.push(failed(255, "Permission denied"));
+		expect(await say(`test h${MAX_HOSTS - 1}`)).toContain("permission denied");
+		expect(readRuntime(home, `h${MAX_HOSTS - 1}`)).toMatchObject({ failures: 1, sends: [NOW] });
+		expect(readRuntime(home, "h0")).toMatchObject({ failures: 1, sends: [NOW] });
+		expect(JSON.parse(fs.readFileSync(runtimeFile(home), "utf8")).hosts.some((entry: { name: string }) => entry.name === "orphan")).toBe(false);
 	});
 
 	test("a bridge refusal is a working transport: it resets the failure count", async () => {

@@ -22,7 +22,7 @@ import {
 	ensureHostId, hasOnlyKeys, hasPeerMessageMarker, hostLabel, isReason, isRecord, safeName, type Reason,
 } from "./hosts_wire";
 import { looksLikeSecret } from "./secrets";
-import { readState, stateRoot, updateState } from "./store";
+import { acquire, LOCK_TIMEOUT_MS, privateDir, readState, stateRoot, updateState } from "./store";
 
 export const REQUEST_TIMEOUT_MS = 20_000;
 export const STDOUT_MAX = 256 * 1024;
@@ -106,6 +106,9 @@ interface RuntimeEntry {
 	/** Consecutive transport failures; reset by any well-formed bridge answer. */
 	failures: number;
 	coolUntil?: number;
+	/** Identifies this runtime generation and, while half-open, the one permitted probe. */
+	generation?: string;
+	probe?: { id: string; until: number };
 	lastAt?: number;
 	last?: string;
 	/** Start times (ms) of requests in the last hour. */
@@ -122,13 +125,17 @@ const emptyRuntime = (): RuntimeState => ({ version: 1, hosts: [] });
 
 function validateRuntime(value: unknown): RuntimeState {
 	if (!isRecord(value) || value.version !== 1 || !hasOnlyKeys(value, ["version", "hosts"]) || !Array.isArray(value.hosts) || value.hosts.length > MAX_HOSTS) throw new Error("unsupported version or malformed fields");
+	const names = new Set<string>();
 	for (const entry of value.hosts) {
 		const finite = (x: unknown) => typeof x === "number" && Number.isFinite(x);
-		const ok = isRecord(entry) && hasOnlyKeys(entry, ["name", "failures", "sends"], ["coolUntil", "lastAt", "last"]) && typeof entry.name === "string" && HOST_NAME_RE.test(entry.name) &&
+		const ok = isRecord(entry) && hasOnlyKeys(entry, ["name", "failures", "sends"], ["coolUntil", "lastAt", "last", "generation", "probe"]) && typeof entry.name === "string" && HOST_NAME_RE.test(entry.name) &&
 			Number.isInteger(entry.failures) && (entry.failures as number) >= 0 && Array.isArray(entry.sends) && entry.sends.length <= RATE_PER_HOUR && entry.sends.every(finite) &&
 			(entry.coolUntil === undefined || finite(entry.coolUntil)) && (entry.lastAt === undefined || finite(entry.lastAt)) &&
+			(entry.generation === undefined || (typeof entry.generation === "string" && /^[0-9a-f]{32}$/.test(entry.generation))) &&
+			(entry.probe === undefined || (isRecord(entry.probe) && hasOnlyKeys(entry.probe, ["id", "until"]) && typeof entry.probe.id === "string" && /^[0-9a-f]{32}$/.test(entry.probe.id) && finite(entry.probe.until))) &&
 			(entry.last === undefined || (typeof entry.last === "string" && entry.last.length <= MAX_LAST));
-		if (!ok) throw new Error("malformed runtime entry");
+		if (!ok || names.has((entry as unknown as RuntimeEntry).name)) throw new Error("malformed runtime entry");
+		names.add((entry as unknown as RuntimeEntry).name);
 	}
 	return value as unknown as RuntimeState;
 }
@@ -141,18 +148,38 @@ export function readRuntime(home: string, name: string): RuntimeEntry {
 
 function putRuntime(state: RuntimeState, entry: RuntimeEntry): RuntimeState {
 	const others = state.hosts.filter(other => other.name !== entry.name);
-	return others.length >= MAX_HOSTS ? state : { version: 1, hosts: [...others, entry] };
+	if (others.length >= MAX_HOSTS) throw new Error("host runtime capacity reached");
+	return { version: 1, hosts: [...others, entry] };
+}
+
+/** Serialize configuration changes with runtime reservations and completions across processes. */
+async function withHostLock<T>(home: string, action: () => Promise<T>): Promise<T> {
+	privateDir(stateRoot(home));
+	const lock = await acquire(`${hostsFile(home)}.runtime.lock`, LOCK_TIMEOUT_MS);
+	try {
+		return await action();
+	} finally {
+		lock.release();
+	}
 }
 
 /** Reserve one request slot: refuses while cooling down or at the hourly limit, otherwise counts the request. */
-async function reserve(home: string, name: string, now: number): Promise<{ ok: true } | { ok: false; reason: string }> {
-	return updateState<RuntimeState, { ok: true } | { ok: false; reason: string }>(runtimeFile(home), emptyRuntime, validateRuntime, current => {
-		const entry = current.hosts.find(other => other.name === name) ?? freshRuntime(name);
+async function reserve(home: string, host: HostEntry, now: number): Promise<{ ok: true; generation: string; probeId?: string } | { ok: false; reason: string }> {
+	return withHostLock(home, () => updateState<RuntimeState, { ok: true; generation: string; probeId?: string } | { ok: false; reason: string }>(runtimeFile(home), emptyRuntime, validateRuntime, current => {
+		const configured = readHosts(home);
+		const match = find(configured, host.name);
+		if (!match || match.ssh !== host.ssh || match.remoteId !== host.remoteId) return { result: { ok: false, reason: `host ${host.name} is no longer configured` } };
+		const names = new Set(configured.map(entry => entry.name));
+		const state: RuntimeState = { version: 1, hosts: current.hosts.filter(entry => names.has(entry.name)) };
+		const entry = state.hosts.find(other => other.name === host.name) ?? freshRuntime(host.name);
 		if (entry.coolUntil !== undefined && now < entry.coolUntil) return { result: { ok: false, reason: `host cooling down until ${new Date(entry.coolUntil).toISOString()}` } };
+		if (entry.probe && now < entry.probe.until) return { result: { ok: false, reason: "host recovery probe in progress" } };
 		const sends = entry.sends.filter(at => now - at < HOUR_MS);
-		if (sends.length >= RATE_PER_HOUR) return { result: { ok: false, reason: `rate limit reached (${RATE_PER_HOUR} requests per hour) for host ${name}` } };
-		return { state: putRuntime(current, { ...entry, sends: [...sends, now] }), result: { ok: true } };
-	});
+		if (sends.length >= RATE_PER_HOUR) return { result: { ok: false, reason: `rate limit reached (${RATE_PER_HOUR} requests per hour) for host ${host.name}` } };
+		const generation = entry.generation ?? randomBytes(16).toString("hex");
+		const probeId = entry.failures >= BREAKER_FAILURES ? randomBytes(16).toString("hex") : undefined;
+		return { state: putRuntime(state, { ...entry, generation, sends: [...sends, now], probe: probeId ? { id: probeId, until: now + REQUEST_TIMEOUT_MS } : undefined }), result: { ok: true, generation, ...(probeId ? { probeId } : {}) } };
+	}));
 }
 
 /**
@@ -160,17 +187,19 @@ async function reserve(home: string, name: string, now: number): Promise<{ ok: t
  * Never throws: by now the request may have been delivered, and the caller must still be able to report that. A
  * runtime file that cannot be updated makes the next `reserve` fail (closed) instead.
  */
-async function record(home: string, name: string, now: number, last: string, transportFailure: boolean): Promise<void> {
+async function record(home: string, name: string, generation: string, probeId: string | undefined, now: number, last: string, transportFailure: boolean): Promise<void> {
 	try {
-		await updateState<RuntimeState, void>(runtimeFile(home), emptyRuntime, validateRuntime, current => {
-			const entry = current.hosts.find(other => other.name === name) ?? freshRuntime(name);
+		await withHostLock(home, () => updateState<RuntimeState, void>(runtimeFile(home), emptyRuntime, validateRuntime, current => {
+			const entry = current.hosts.find(other => other.name === name);
+			if (!entry || entry.generation !== generation || (probeId !== undefined ? entry.probe?.id !== probeId : entry.probe !== undefined)) return { result: undefined };
+			if (!find(readHosts(home), name)) return { state: { version: 1, hosts: current.hosts.filter(other => other.name !== name) }, result: undefined };
 			const failures = transportFailure ? entry.failures + 1 : 0;
 			const next: RuntimeEntry = {
-				name, failures, sends: entry.sends, lastAt: now, last: last.slice(0, MAX_LAST),
+				name, generation, failures, sends: entry.sends, lastAt: now, last: last.slice(0, MAX_LAST),
 				...(failures >= BREAKER_FAILURES ? { coolUntil: now + COOLDOWN_MS } : {}),
 			};
 			return { state: putRuntime(current, next), result: undefined };
-		});
+		}));
 	} catch {
 		// see above
 	}
@@ -291,6 +320,8 @@ export interface HostsDeps {
 	sshBin(): string;
 	run(argv: string[], stdin: string): Promise<RunResult>;
 	sleep(ms: number): Promise<void>;
+	/** Test seam: pause after a host is removed from configuration, before runtime cleanup. */
+	afterRemoveForTests?(): Promise<void>;
 }
 
 const defaultDeps: HostsDeps = {
@@ -370,7 +401,7 @@ async function exchange(deps: HostsDeps, host: Pick<FeatureHost, "home" | "now">
 	const origin = await ensureHostId(host.home);
 	let last: Failure | undefined;
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-		const slot = await reserve(host.home, entry.name, host.now());
+		const slot = await reserve(host.home, entry, host.now());
 		if (!slot.ok) return last ? { kind: "failed", reason: last.reason, unknown: false } : { kind: "not-sent", reason: slot.reason };
 		const id = randomBytes(16).toString("hex");
 		const line = `${JSON.stringify({ v: 1, id, ts: host.now(), hops: 0, origin: { hostId: origin, name: hostLabel(origin) }, ...(pinned ? { expect: pinned } : {}), ...payload })}\n`;
@@ -379,11 +410,11 @@ async function exchange(deps: HostsDeps, host: Pick<FeatureHost, "home" | "now">
 		if (parsed?.kind === "ok" || parsed?.kind === "refused") {
 			const mismatch = (parsed.hostId !== undefined && pinned !== undefined && parsed.hostId !== pinned) || (parsed.kind === "refused" && parsed.reason === "host identity mismatch");
 			const outcome: Outcome = mismatch ? { kind: "mismatch", acted: parsed.kind === "ok" } : parsed.kind === "ok" ? parsed : { kind: "refused", reason: parsed.reason };
-			await record(host.home, entry.name, host.now(), outcome.kind === "ok" ? "ok" : outcome.kind === "mismatch" ? "host identity changed: refused" : `bridge refused: ${outcome.kind === "refused" ? outcome.reason : ""}`, false);
+			await record(host.home, entry.name, slot.generation, slot.probeId, host.now(), outcome.kind === "ok" ? "ok" : outcome.kind === "mismatch" ? "host identity changed: refused" : `bridge refused: ${outcome.kind === "refused" ? outcome.reason : ""}`, false);
 			return outcome;
 		}
 		const failure: Failure = parsed ? { reason: "bridge protocol error", retryable: false, notSent: false } : classify(run);
-		await record(host.home, entry.name, host.now(), failure.reason, true);
+		await record(host.home, entry.name, slot.generation, slot.probeId, host.now(), failure.reason, true);
 		last = failure;
 		if (payload.op === "message" && !failure.notSent) return { kind: "failed", reason: failure.reason, unknown: true };
 		if (!failure.retryable || attempt === MAX_ATTEMPTS) break;
@@ -484,28 +515,33 @@ export function createHosts(deps: HostsDeps): Feature {
 		if (!HOST_NAME_RE.test(name)) return "error: host name must be 1-24 characters: a-z, 0-9 or '-'";
 		const invalid = sshTargetError(target);
 		if (invalid) return `error: ${invalid}`;
-		const result = await updateState<HostsState, string>(hostsFile(host.home), emptyHosts, validateHosts, current => {
-			if (find(current.hosts, name)) return { result: `error: host ${name} already exists; remove it first` };
-			if (current.hosts.length >= MAX_HOSTS) return { result: `error: host limit reached (${MAX_HOSTS}); remove a host first` };
-			return { state: { version: 1, hosts: [...current.hosts, { name, ssh: target }] }, result: "" };
+		return withHostLock(host.home, async () => {
+			const configured = readHosts(host.home);
+			if (find(configured, name)) return `error: host ${name} already exists; remove it first`;
+			if (configured.length >= MAX_HOSTS) return `error: host limit reached (${MAX_HOSTS}); remove a host first`;
+			// Clear an old generation before publishing the name; a crash cannot expose stale counters.
+			await updateState<RuntimeState, void>(runtimeFile(host.home), emptyRuntime, validateRuntime, current => ({ state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: undefined }));
+			await updateState<HostsState, void>(hostsFile(host.home), emptyHosts, validateHosts, current => ({
+				state: { version: 1, hosts: [...current.hosts, { name, ssh: target }] }, result: undefined,
+			}));
+			return `added host ${name} (${target}); nothing was contacted. Next: /peers hosts test ${name} to check the connection and pin its host id`;
 		});
-		if (result) return result;
-		// A re-added name starts with a clean breaker and rate window.
-		await updateState<RuntimeState, void>(runtimeFile(host.home), emptyRuntime, validateRuntime, current => ({ state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: undefined }));
-		return `added host ${name} (${target}); nothing was contacted. Next: /peers hosts test ${name} to check the connection and pin its host id`;
 	}
 
 	async function remove(args: string[], host: FeatureHost): Promise<string> {
 		if (args.length !== 1) return USAGE;
 		if (!host.isMaster()) return MASTER_ONLY;
 		const name = args[0];
-		const removed = await updateState<HostsState, boolean>(hostsFile(host.home), emptyHosts, validateHosts, current => {
-			if (!find(current.hosts, name)) return { result: false };
-			return { state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: true };
+		return withHostLock(host.home, async () => {
+			const removed = await updateState<HostsState, boolean>(hostsFile(host.home), emptyHosts, validateHosts, current => {
+				if (!find(current.hosts, name)) return { result: false };
+				return { state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: true };
+			});
+			if (!removed) return `error: no host named ${name}`;
+			if (deps.afterRemoveForTests) await deps.afterRemoveForTests();
+			await updateState<RuntimeState, void>(runtimeFile(host.home), emptyRuntime, validateRuntime, current => ({ state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: undefined }));
+			return `removed host ${name} and its pin; no further requests will be sent to it. Also delete its key's line from the remote authorized_keys (see docs/features/hosts.md)`;
 		});
-		if (!removed) return `error: no host named ${name}`;
-		await updateState<RuntimeState, void>(runtimeFile(host.home), emptyRuntime, validateRuntime, current => ({ state: { version: 1, hosts: current.hosts.filter(entry => entry.name !== name) }, result: undefined }));
-		return `removed host ${name} and its pin; no further requests will be sent to it. Also delete its key's line from the remote authorized_keys (see docs/features/hosts.md)`;
 	}
 
 	function list(host: FeatureHost): string {
