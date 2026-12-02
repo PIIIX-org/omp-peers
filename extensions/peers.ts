@@ -232,7 +232,7 @@ const sessionPath = () => path.join(SESSION_ROOT, `${state.id}.json`);
 // what the restart rule reads at the next start (`false` while this process runs, so a crash leaves it behind).
 function saveSession(): void {
 	if (!state.sessionLock?.acquired) return;
-	const record = { sessionId: state.sessionId, ...state.saved, clean: state.clean, managed: state.managedTurn };
+	const record = { sessionId: state.sessionId, ...state.saved, clean: state.clean, managed: !state.restartPending && state.managedTurn };
 	const text = JSON.stringify(record);
 	if (text === state.persisted) return;
 	const file = sessionPath();
@@ -897,8 +897,8 @@ function teardown(clean = true): void {
 		fs.rmSync(infoPath(state.id), { force: true });
 	}
 	if (state.sessionLock?.acquired && clean) {
-		// A clean exit: the next start of this session is a normal reopen, not a blackout.
-		state.clean = true;
+		// An unrecorded restart pause must survive a normal close as an unmanaged, unclean run.
+		state.clean = !state.restartPending;
 		state.pendingManaged = false;
 		state.managedTurn = false;
 		saveSession();
@@ -1023,7 +1023,7 @@ export default function peers(pi: ExtensionAPI) {
 		autoCompactRuntime.onAgentStart(ctx);
 		if (ctx.agent.kind === "main" && state.server && bind(ctx)) notifications.start();
 		// The turn a master request asked for has begun: it is working under the master's management until it ends.
-		if (ctx.agent.kind === "main" && state.pendingManaged) {
+		if (ctx.agent.kind === "main" && state.manager === ctx.sessionManager && state.pendingManaged) {
 			state.pendingManaged = false;
 			state.managedTurn = true;
 		}
@@ -1031,7 +1031,7 @@ export default function peers(pi: ExtensionAPI) {
 	});
 	pi.on("agent_end", async (_event, ctx) => {
 		if (ctx.agent.kind === "main" && state.server && bind(ctx)) notifications.end(selfInfo(pi).name);
-		if (ctx.agent.kind === "main") {
+		if (ctx.agent.kind === "main" && state.manager === ctx.sessionManager) {
 			state.pendingManaged = false;
 			state.managedTurn = false;
 		}

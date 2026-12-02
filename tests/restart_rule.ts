@@ -34,6 +34,7 @@ const ctxFor = (kind: string) => ({
 	setInterval() { return undefined; }, clearTimer() {}, setTimeout() { return undefined; }, shutdown() {},
 }) as unknown as ExtensionContext;
 const ctx = ctxFor("main");
+const foreignCtx = { ...ctx, sessionManager: { getSessionId: () => "foreign-session" } } as ExtensionContext;
 const api = {
 	zod: z, setLabel() {}, getSessionName: () => "", getThinkingLevel: () => "off",
 	on(name: string, fn: (event: unknown, context: ExtensionContext) => Promise<unknown>) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
@@ -43,9 +44,9 @@ const api = {
 	sendUserMessage(text: string) { sent.push(text); },
 } as unknown as ExtensionAPI;
 
-async function emit(name: string): Promise<void> {
+async function emit(name: string, context = ctx): Promise<void> {
 	const event = name === "turn_end" ? { type: name, message: { role: "assistant", stopReason: "stop" } } : { type: name };
-	for (const fn of hooks.get(name) ?? []) await fn(event, ctx);
+	for (const fn of hooks.get(name) ?? []) await fn(event, context);
 }
 async function command(args: string): Promise<string> {
 	await commands.get("peers")!(args, ctx);
@@ -216,6 +217,29 @@ try {
 	assert.equal(view("ses-work").by, "restart");
 	await command("resume");
 
+	// A foreign ACP manager must neither consume pending master work nor clear a running managed turn.
+	await switchTo("ses-foreign");
+	assert.equal((await rpc("ses-foreign", { op: "prompt", text: "managed task", tier: "keep" })).ok, true);
+	await emit("agent_start", foreignCtx);
+	await emit("turn_end");
+	assert.equal(saved("ses-foreign").managed, false, "foreign agent_start cannot start the pinned manager's pending work");
+	await emit("agent_start");
+	assert.equal(saved("ses-foreign").managed, true, "pending master provenance survives foreign agent_start");
+	await emit("agent_end", foreignCtx);
+	await emit("turn_end");
+	assert.equal(saved("ses-foreign").managed, true, "foreign agent_end cannot clear the pinned manager's running provenance");
+	await emit("agent_end");
+	assert.equal((await rpc("ses-foreign", { op: "prompt", text: "another managed task", tier: "keep" })).ok, true);
+	await emit("agent_end", foreignCtx);
+	await emit("agent_start");
+	const foreignMid = saved("ses-foreign");
+	assert.equal(foreignMid.managed, true, "foreign agent_end cannot clear pending master provenance");
+	await switchTo("ses-managed");
+	leave("ses-foreign", foreignMid);
+	await switchTo("ses-foreign");
+	assert.equal(view("ses-foreign").paused, false, "a blackout during managed work does not trigger a restart pause");
+	assert.equal(fs.existsSync(savedFile("foreign-session")), false);
+
 	// ---- A failed restart-pause write keeps the session gated until it is recorded or the user resumes -------
 	const stateDir = path.dirname(pauseFile(home));
 	const stateBackup = `${stateDir}.bak`;
@@ -254,6 +278,22 @@ try {
 	assert.equal(view("ses-fail").by, "restart");
 	assert.equal(view("ses-fail").reason, RESTART_REASON);
 	assert.deepEqual(await rpc("ses-fail", { op: "resume" }), { ok: false, error: RESUME_REFUSED.restart }, "recorded: now refused by the stored provenance");
+	assert.match(await command("resume"), /\(it was paused by the restart rule\)/);
+
+	// Closing while the write is still broken must not turn the pending obligation into a clean reopen.
+	breakStateDir();
+	leave("ses-fail-close", { clean: false, managed: false });
+	await switchTo("ses-fail-close");
+	await until(() => warnings(stablePeerId("ses-fail-close")) === 1);
+	await switchTo("ses-managed");
+	assert.equal(saved("ses-fail-close").clean, false);
+	assert.equal(saved("ses-fail-close").managed, false);
+	repairStateDir();
+	await switchTo("ses-fail-close");
+	await until(() => view("ses-fail-close").paused);
+	assert.equal(view("ses-fail-close").by, "restart");
+	assert.deepEqual(await rpc("ses-fail-close", { op: "message", text: "still gated" }), { ok: false, status: "deferred", paused: true, error: "session is paused" });
+	assert.deepEqual(await rpc("ses-fail-close", { op: "resume" }), { ok: false, error: RESUME_REFUSED.restart });
 	assert.match(await command("resume"), /\(it was paused by the restart rule\)/);
 
 	// The user can cancel a pause that cannot be recorded; a later repair then writes nothing.
