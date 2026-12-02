@@ -240,6 +240,19 @@ try {
 	assert.equal(view("ses-foreign").paused, false, "a blackout during managed work does not trigger a restart pause");
 	assert.equal(fs.existsSync(savedFile("foreign-session")), false);
 
+	// Accepted metadata from the actual master does not claim the next user-started turn.
+	await switchTo("ses-metadata");
+	assert.equal((await rpc("ses-metadata", { op: "message", text: "metadata only", notificationOnly: true })).ok, true);
+	await emit("agent_start");
+	const metadataMid = saved("ses-metadata");
+	assert.equal(metadataMid.managed, false, "deferred metadata is not a master-started turn");
+	await emit("agent_end");
+	await switchTo("ses-managed");
+	leave("ses-metadata", metadataMid);
+	await switchTo("ses-metadata");
+	assert.equal(view("ses-metadata").by, "restart", "a blackout during the following user turn still requires local resume");
+	await command("resume");
+
 	// ---- A failed restart-pause write keeps the session gated until it is recorded or the user resumes -------
 	const stateDir = path.dirname(pauseFile(home));
 	const stateBackup = `${stateDir}.bak`;
@@ -295,6 +308,46 @@ try {
 	assert.deepEqual(await rpc("ses-fail-close", { op: "message", text: "still gated" }), { ok: false, status: "deferred", paused: true, error: "session is paused" });
 	assert.deepEqual(await rpc("ses-fail-close", { op: "resume" }), { ok: false, error: RESUME_REFUSED.restart });
 	assert.match(await command("resume"), /\(it was paused by the restart rule\)/);
+
+	// An unreadable pause view is not evidence that the restart obligation was recorded.
+	for (const fault of ["malformed", "unreadable"]) {
+		for (const closeBeforeRepair of [false, true]) {
+			const session = `ses-${fault}-${closeBeforeRepair ? "closed" : "running"}`;
+			const file = pauseFile(home);
+			const original = fs.readFileSync(file, "utf8");
+			const backup = `${file}.unreadable`;
+			if (fault === "malformed") fs.writeFileSync(file, "{broken");
+			else {
+				fs.renameSync(file, backup);
+				fs.symlinkSync(backup, file);
+			}
+			try {
+				leave(session, { clean: false, managed: false });
+				await switchTo(session);
+				assert.equal(view(session).paused, true);
+				assert.equal(typeof view(session).error, "string");
+				await until(() => warnings(stablePeerId(session)) === 1);
+				if (closeBeforeRepair) {
+					await switchTo("ses-managed");
+					assert.equal(saved(session).clean, false, "unreadable pause state cannot discharge the restart obligation on close");
+					assert.equal(saved(session).managed, false);
+				}
+			} finally {
+				if (fault === "malformed") fs.writeFileSync(file, original);
+				else {
+					fs.unlinkSync(file);
+					fs.renameSync(backup, file);
+				}
+			}
+			if (closeBeforeRepair) await switchTo(session);
+			else assert.equal(view(session).paused, false, "repair restored valid state without an entry for this session");
+			assert.deepEqual(await rpc(session, { op: "prompt", text: "must not wake after repair" }), { ok: false, status: "refused", paused: true, error: "session is paused" });
+			assert.deepEqual(await rpc(session, { op: "resume" }), { ok: false, error: RESUME_REFUSED.restart });
+			await emit("turn_end");
+			await until(() => view(session).by === "restart");
+			assert.match(await command("resume"), /\(it was paused by the restart rule\)/);
+		}
+	}
 
 	// The user can cancel a pause that cannot be recorded; a later repair then writes nothing.
 	breakStateDir();

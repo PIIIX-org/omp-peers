@@ -437,7 +437,7 @@ describe("pause status", () => {
 });
 
 describe("restart rule", () => {
-	type Case = { name: string; saved: Parameters<typeof restartDecision>[0]; paused: boolean; expected: "pause" | "none" };
+	type Case = { name: string; saved: Parameters<typeof restartDecision>[0]; paused: boolean; error?: string; expected: "pause" | "none" };
 	const cases: Case[] = [
 		{ name: "no saved record (a brand-new session)", saved: undefined, paused: false, expected: "none" },
 		{ name: "clean exit, idle", saved: { clean: true, managed: false }, paused: false, expected: "none" },
@@ -451,8 +451,11 @@ describe("restart rule", () => {
 		{ name: "unclean, idle, already paused", saved: { clean: false, managed: false }, paused: true, expected: "none" },
 		{ name: "unclean, managed, already paused", saved: { clean: false, managed: true }, paused: true, expected: "none" },
 		{ name: "clean, already paused", saved: { clean: true, managed: false }, paused: true, expected: "none" },
+		{ name: "unclean, unmanaged, pause state unreadable", saved: { clean: false, managed: false }, paused: true, error: "state unreadable", expected: "pause" },
+		{ name: "unclean, managed, pause state unreadable", saved: { clean: false, managed: true }, paused: true, error: "state unreadable", expected: "none" },
+		{ name: "clean, pause state unreadable", saved: { clean: true, managed: false }, paused: true, error: "state unreadable", expected: "none" },
 	];
-	for (const c of cases) test(`${c.name} -> ${c.expected}`, () => expect(restartDecision(c.saved, { paused: c.paused })).toBe(c.expected));
+	for (const c of cases) test(`${c.name} -> ${c.expected}`, () => expect(restartDecision(c.saved, { paused: c.paused, error: c.error })).toBe(c.expected));
 
 	test("the decision is pure: the same input always gives the same answer and no file is touched", () => {
 		for (let i = 0; i < 3; i++) expect(restartDecision({ clean: false, managed: false }, { paused: false })).toBe("pause");

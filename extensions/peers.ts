@@ -631,7 +631,7 @@ interface HandleTrace {
  * claim can only make the restart rule skip the automatic pause.
  */
 function noteManaged(req: Req): void {
-	if (!req.from?.id || masterId() !== req.from.id) return;
+	if (req.notificationOnly === true || !req.from?.id || masterId() !== req.from.id) return;
 	if (state.ctx?.isIdle() !== false) state.pendingManaged = true;
 }
 

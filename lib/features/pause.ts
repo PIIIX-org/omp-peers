@@ -217,12 +217,12 @@ export interface SavedRun {
 
 /**
  * The restart rule, as a pure function: `pause` only for a session whose previous run did not end cleanly
- * (`clean === false`), that was not working under the master's management, and that is not already paused.
+ * (`clean === false`), that was not working under the master's management, and that has no confirmed stored pause.
  * No saved record (a new session), a clean exit, a record from an older version (no `clean`), a managed
- * session (the master may continue it) and an existing pause (its provenance stays) all give `none`.
+ * session and a readable existing pause give `none`. A read error is not a recorded restart obligation.
  */
-export function restartDecision(saved: SavedRun | undefined, current: Pick<PauseView, "paused">): "pause" | "none" {
-	if (!saved || saved.clean !== false || saved.managed === true || current.paused) return "none";
+export function restartDecision(saved: SavedRun | undefined, current: Pick<PauseView, "paused" | "error">): "pause" | "none" {
+	if (!saved || saved.clean !== false || saved.managed === true || (current.paused && current.error === undefined)) return "none";
 	return "pause";
 }
 
