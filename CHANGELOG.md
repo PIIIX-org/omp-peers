@@ -14,6 +14,10 @@
 
 - The peer-message header check matches the words `message from peer session` in order, and the events prefix `[external event`, on folded copies (markdown and HTML rendered, format characters ignored or separating words at each position, look-alikes including dotless i folded, stray brackets tolerated anywhere) using the events feature's shared fold; identifiers like `message_from_peer_session_count` and camel case pass. The test network guard trusts no directory: a program named like a network tool runs only if it is a text script (`#!`, no NUL byte) carrying the exact line `# omp-peers netguard fake` in its first 512 bytes. Recovery probes are reserved one at a time, and host removal or replacement cannot discard another request's rate-limit reservation.
 
+### Watcher metadata delivery
+
+- Queue completion-watcher digests for the master's next ordinary turn without starting an autonomous model turn. Metadata still reaches the recipient and retains acknowledged outbox delivery, pause/refusal gates and deduplication. Ordinary messages and material reports keep their existing immediate delivery; notification-only messages cannot carry reports or dispatched work.
+
 ### FIFO-safe writes
 
 - A FIFO a same-user process plants at the notifications journal no longer blocks a session: the journal is opened `O_NONBLOCK` and only a regular file is written. The registry, master-claim and session-metadata files are written through a temp file with a random name created `O_EXCL` (no pre-placed FIFO or symlink), written in full and renamed, and removed again if anything fails.

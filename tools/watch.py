@@ -3,7 +3,7 @@
 # Copyright (c) 2026 PIIIX-org contributors
 """Persist peer turn-ended notifications without reading transcripts or calling a provider.
 
-Delivery uses the current master's message RPC, which can start a model turn there.
+Delivery queues metadata for the master's next ordinary turn without starting a model turn.
 Busy/idle and agent_end do not establish task completion or background quiescence.
 """
 import argparse
@@ -531,7 +531,7 @@ class Watcher:
         self.next_send = time.monotonic() + 3.2  # Below the peer's 20 messages/minute limit.
         try:
             peer_rpc(master, {"op": "message", "from": {"id": "completion-watcher", "name": "Completion watcher"},
-                             "text": text}, stop=self.is_stopping)
+                             "text": text, "notificationOnly": True}, stop=self.is_stopping)
         except PeerPaused:
             # The master is paused: every digest stays queued, unacknowledged, and the retry is slow and quiet.
             self.next_send = time.monotonic() + PAUSED_RETRY_SECONDS

@@ -174,6 +174,8 @@ interface Req {
 	value?: unknown;
 	n?: number;
 	report?: Report;
+	/** Metadata for the next ordinary turn, never an autonomous prompt or report. */
+	notificationOnly?: boolean;
 	/** Random id the sender attaches to a control op so both sides' audit records correlate. A claim, like `from`. */
 	request?: string;
 	/** Set by the dependency dispatcher: the receiver refuses this message while its control is locked. */
@@ -610,6 +612,9 @@ async function handle(pi: ExtensionAPI, req: Req, trace: HandleTrace = {}): Prom
 	const remote = req.origin === undefined ? undefined : readRemoteMessage(req);
 	if (remote && !remote.ok) return { ok: false, error: remote.error };
 	if (req.report !== undefined && req.op !== "message") return { ok: false, error: "report is valid only for message requests" };
+	if (req.notificationOnly !== undefined && (typeof req.notificationOnly !== "boolean" || req.op !== "message")) {
+		return { ok: false, error: "notificationOnly must be a boolean on a message request" };
+	}
 	const text = typeof req.text === "string" ? req.text : "";
 	if (CONTROL_OPS.has(req.op)) {
 		if (!state.control) return { ok: false, error: "peer is locked (control refused)" };
@@ -638,6 +643,10 @@ async function handle(pi: ExtensionAPI, req: Req, trace: HandleTrace = {}): Prom
 				({ text, report } = readMessage(req));
 			} catch (error) {
 				return { ok: false, error: `invalid message/report: ${(error as Error).message}` };
+			}
+			const notificationOnly = req.notificationOnly === true;
+			if (notificationOnly && (report !== undefined || req.dependency === true || req.event !== undefined)) {
+				return { ok: false, error: "notifications cannot carry reports or dispatched work" };
 			}
 			const from = remote?.ok ? remote.from : req.from ?? { id: "?", name: "unknown" };
 			// An external-event delivery is rendered HERE from its structured field, so the authority wording ("authorized by the
@@ -679,7 +688,7 @@ async function handle(pi: ExtensionAPI, req: Req, trace: HandleTrace = {}): Prom
 					display: true,
 					attribution: "agent",
 				},
-				{ deliverAs: "aside", triggerTurn: true },
+				notificationOnly ? { deliverAs: "nextTurn", triggerTurn: false } : { deliverAs: "aside", triggerTurn: true },
 			);
 			ctx.ui.notify(`Message from ${from.name} (${from.id})${remote ? " [remote]" : ""}`, "info");
 			return { ok: true, peerId: state.id, sessionId: state.sessionId };
