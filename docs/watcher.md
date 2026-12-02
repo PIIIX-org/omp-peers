@@ -1,6 +1,6 @@
 # Persistent peer watcher
 
-The watcher polls the local OMP peer registry and selected lifecycle metadata. It queues turn-ended transitions and sends unreported transitions to the current master as a digest, at most once per five minutes by default. It keeps running when OMP has no sessions or no master and sends no provider request itself. **A delivered notification can start a model turn in the master and consume provider quota.** Install it only if you want that behavior.
+The watcher polls the local OMP peer registry and selected lifecycle metadata. It queues turn-ended transitions and sends unreported transitions to the current master as a digest, at most once per five minutes by default. Digests use notification-only delivery for the next ordinary turn; they do not start or extend a model turn. Explicit reports retain their immediate peer-message route and may consume provider quota. Upgrade the extension and watcher together for notification-only delivery; an older receiver does not understand this delivery flag.
 
 ## Run in the foreground
 
