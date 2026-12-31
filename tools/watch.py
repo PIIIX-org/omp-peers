@@ -9,7 +9,6 @@ Busy/idle and agent_end do not establish task completion or background quiescenc
 import argparse
 import datetime
 import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -21,6 +20,11 @@ import stat
 import sys
 import tempfile
 import time
+
+if os.name == "nt":
+    import winwatch
+else:
+    import fcntl
 
 RPC_TIMEOUT = 2
 # Allow one bounded RPC plus time to persist state before launchd escalates.
@@ -39,6 +43,11 @@ def open_regular(path):
     A FIFO planted by a same-user process would otherwise hang the watcher in open() or read(); it is refused with OSError,
     which every caller already treats as "unreadable".
     """
+    if os.name == "nt":
+        try:
+            return winwatch.private_file(path)
+        except ValueError as error:
+            raise OSError(errno.EINVAL, "unsafe path") from error
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -60,6 +69,8 @@ def read_json(path):
 
 def private_directory(path):
     path = Path(path)
+    if os.name == "nt":
+        return winwatch.private_directory(path)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -70,6 +81,8 @@ def private_directory(path):
 
 def private_open(path):
     """Open an owned regular runtime file without following a final symlink."""
+    if os.name == "nt":
+        return winwatch.private_file(path, "r+")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
@@ -83,6 +96,8 @@ def private_open(path):
 
 
 def atomic_json(path, value):
+    if os.name == "nt":
+        return winwatch.write_atomic(path, json.dumps(value, separators=(",", ":")).encode())
     fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as out:
@@ -94,6 +109,8 @@ def atomic_json(path, value):
 
 
 def alive(pid):
+    if os.name == "nt":
+        return winwatch.birth(pid) is not None
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
@@ -117,31 +134,34 @@ def peer_rpc(peer, request, *, stop=None):
             raise TimeoutError("peer acknowledgement timed out")
         return seconds
 
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(remaining())
-        conn.connect(peer["sock"])
-        conn.settimeout(remaining())
-        conn.sendall(json.dumps(request).encode() + b"\n")
-        data = bytearray()
-        while b"\n" not in data:
-            conn.settimeout(min(0.05, remaining()) if stop is not None else remaining())
-            try:
-                chunk = conn.recv(65536)
-            except socket.timeout:
-                continue
-            if not chunk:
-                raise ConnectionError("peer closed before acknowledgement")
-            data.extend(chunk)
-            if len(data) > 256 * 1024:
-                raise ConnectionError("peer response too large")
-        remaining()  # A late acknowledgement cannot commit a cancelled delivery.
-        response = json.loads(data.split(b"\n", 1)[0])
-        if isinstance(response, dict) and response.get("ok") is False and response.get("paused") is True:
-            raise PeerPaused("peer is paused")
-        if not isinstance(response, dict) or response.get("ok") is not True:
-            # Peer error text can contain private content. Do not copy it into logs.
-            raise ConnectionError("peer refused notification")
-        return response
+    if os.name == "nt":
+        data = winwatch.exchange(peer, request, remaining)
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(remaining())
+            conn.connect(peer["sock"])
+            conn.settimeout(remaining())
+            conn.sendall(json.dumps(request).encode() + b"\n")
+            data = bytearray()
+            while b"\n" not in data:
+                conn.settimeout(min(0.05, remaining()) if stop is not None else remaining())
+                try:
+                    chunk = conn.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError("peer closed before acknowledgement")
+                data.extend(chunk)
+                if len(data) > 256 * 1024:
+                    raise ConnectionError("peer response too large")
+    remaining()  # A late acknowledgement cannot commit a cancelled delivery.
+    response = json.loads(data.split(b"\n", 1)[0])
+    if isinstance(response, dict) and response.get("ok") is False and response.get("paused") is True:
+        raise PeerPaused("peer is paused")
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        # Peer error text can contain private content. Do not copy it into logs.
+        raise ConnectionError("peer refused notification")
+    return response
 
 
 class Watcher:
@@ -156,6 +176,7 @@ class Watcher:
         self.digest_interval = digest_interval
         self.next_send = 0
         self.stopping = False
+        self.managed_stop = None
         self.last_error = None
         self.dirty = False
         self.restored = False
@@ -186,10 +207,17 @@ class Watcher:
         # Stable session + process identity survives peer-ID rotation. Prefer each
         # process's newest registration, then combine live processes conservatively.
         by_process = {}
+        if os.name == "nt":
+            try:
+                winwatch.check_directory(self.registry)
+            except FileNotFoundError:
+                return {}
         for path in sorted(self.registry.glob("p*.json")):
             peer = read_json(path)
+            if os.name == "nt" and not winwatch.live(peer, path.stem):
+                continue
             sid = peer.get("sessionId")
-            if (not isinstance(sid, str) or not sid or not alive(peer.get("pid"))
+            if (not isinstance(sid, str) or not sid or (os.name != "nt" and not alive(peer.get("pid")))
                     or not isinstance(peer.get("sock"), str) or not peer["sock"]):
                 continue
             key = peer["pid"]
@@ -207,6 +235,11 @@ class Watcher:
         if not isinstance(identity, str) or not identity.startswith("p") or Path(identity).name != identity:
             return None
         peer = read_json(self.registry / (identity + ".json"))
+        if os.name == "nt":
+            if (claim.get("instance") == peer.get("instance") and claim.get("pid") == peer.get("pid")
+                    and winwatch.live(peer, identity)):
+                return peer
+            return None
         if (peer.get("id") == identity and peer.get("pid") == claim.get("pid")
                 and alive(peer.get("pid")) and isinstance(peer.get("sock"), str) and peer["sock"]):
             return peer
@@ -227,6 +260,11 @@ class Watcher:
         """Read the plugin's metadata journal, never session/transcript files."""
         master = self.master()
         master_sid = master.get("sessionId") if master else None
+        if os.name == "nt":
+            try:
+                winwatch.check_directory(self.registry / "notifications")
+            except FileNotFoundError:
+                return
         for path in sorted((self.registry / "notifications").glob("*.jsonl")):
             try:
                 info = path.stat()
@@ -293,6 +331,11 @@ class Watcher:
                 self.report_error("notification metadata unavailable: " + type(error).__name__)
 
     def lifecycle(self, sid, peers, record, baseline=False, notify=True):
+        if os.name == "nt":
+            try:
+                winwatch.local(self.log_dir)
+            except FileNotFoundError:
+                return
         for pid in sorted({peer["pid"] for peer in peers}):
             metadata_healthy = any(peer["pid"] == pid and peer.get("notificationVersion") == 1 for peer in peers)
             for path in sorted(self.log_dir.glob("omp.*." + str(pid) + ".log")):
@@ -560,12 +603,18 @@ class Watcher:
         self.stopping = True
 
     def is_stopping(self):
+        if self.managed_stop and self.managed_stop():
+            self.stopping = True
         return self.stopping
 
-    def run(self, test_message=None):
+    def run(self, test_message=None, *, managed_stop=None, ready=None):
+        self.managed_stop = managed_stop
         with private_open(self.state_dir / "completion.lock") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.name == "nt":
+                    winwatch.lock(lock)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SystemExit("A completion watcher already holds the singleton lock")
             lock.seek(0)
@@ -579,8 +628,10 @@ class Watcher:
             if test_message:
                 self.enqueue("", "WATCHER_TEST", test_message, "test", "operator notification test")
                 self.save()
+            if ready:
+                ready()
             print("WATCHER_READY " + json.dumps({"pid": os.getpid(), "sessions": len(sessions)}), flush=True)
-            while not self.stopping:
+            while not self.is_stopping():
                 try:
                     sessions = self.observe()
                     self.deliver(sessions)
@@ -588,7 +639,7 @@ class Watcher:
                     self.report_error("watch loop recovered: " + type(error).__name__)
                 # Keep signal handling lock-free and bound wakeup even for long intervals.
                 wake_at = time.monotonic() + self.interval
-                while not self.stopping:
+                while not self.is_stopping():
                     remaining = wake_at - time.monotonic()
                     if remaining <= 0:
                         break

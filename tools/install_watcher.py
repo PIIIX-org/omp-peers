@@ -3,7 +3,6 @@
 # Copyright (c) 2026 PIIIX-org contributors
 """Install/uninstall the per-user macOS launchd peer watcher. Never requires sudo."""
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -16,6 +15,9 @@ import tempfile
 import time
 
 from watch import MANAGED_EXIT_TIMEOUT, private_directory, private_open
+
+if os.name != "nt":
+    import fcntl
 
 DEFAULT_LABEL = "org.omp-peers.watcher"
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\Z")
@@ -169,14 +171,14 @@ def main():
     parser.add_argument("action", choices=("install", "uninstall"))
     parser.add_argument("--label", type=valid_label, default=DEFAULT_LABEL)
     parser.add_argument("--state-dir", type=Path, help="default: HOME/.omp-peer-watch")
-    parser.add_argument("--python", type=Path, default=Path(sys.executable), help="absolute Python 3 interpreter for launchd")
+    parser.add_argument("--python", type=Path, default=Path(sys.executable), help="absolute Python 3 interpreter")
     parser.add_argument("--digest-interval", type=float, default=300, help="seconds between idle digests (default: 300)")
     parser.add_argument("--purge", action="store_true", help="uninstall: also remove known state/log files")
     args = parser.parse_args()
     if not math.isfinite(args.digest_interval) or args.digest_interval <= 0:
         parser.error("--digest-interval must be finite and positive")
-    if sys.platform != "darwin":
-        parser.error("launchd installation requires macOS; run tools/watch.py in the foreground on Linux")
+    if sys.platform not in ("darwin", "win32"):
+        parser.error("login installation requires macOS or Windows; run tools/watch.py in the foreground on Linux")
     if args.purge and args.action != "uninstall":
         parser.error("--purge applies only to uninstall")
     home = Path.home().absolute()
@@ -185,7 +187,10 @@ def main():
     if args.action == "install" and (not python.is_file() or not os.access(python, os.X_OK)):
         parser.error("--python must identify an executable Python 3 interpreter")
     try:
-        if args.action == "install":
+        if os.name == "nt":
+            from win_startup import manage
+            manage(args.action, home, state_dir, args.label, python, args.digest_interval, args.purge)
+        elif args.action == "install":
             install(home, state_dir, args.label, python, args.digest_interval)
         else:
             uninstall(home, state_dir, args.label, args.purge)
