@@ -12,6 +12,8 @@
  * passphrase or host key and never reads an ssh private key.
  */
 import { spawn } from "node:child_process";
+import { windows } from "../windows";
+import { Process } from "@oh-my-pi/pi-natives";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -224,10 +226,11 @@ export function setSshBinForTests(bin: string | undefined): void {
 export function resolveSshBin(pathVar: string | undefined): string {
 	for (const dir of (pathVar ?? "").split(path.delimiter)) {
 		if (!dir || !path.isAbsolute(dir)) continue;
-		const candidate = path.join(dir, "ssh");
+		const candidate = path.join(dir, windows ? "ssh.exe" : "ssh");
 		try {
+			windows?.local(candidate);
 			const info = fs.statSync(candidate);
-			if (info.isFile() && (info.mode & 0o111) !== 0) return candidate;
+			if (info.isFile() && (windows || (info.mode & 0o111) !== 0)) return candidate;
 		} catch {
 			// not in this directory
 		}
@@ -260,6 +263,7 @@ export interface RunOptions {
 export function sshEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
 	const env: Record<string, string> = { LC_ALL: "C" };
 	for (const key of ["HOME", "PATH", "USER", "LOGNAME", "SSH_AUTH_SOCK"]) if (source[key] !== undefined) env[key] = source[key];
+	if (windows) for (const key of ["SystemRoot", "USERPROFILE"]) if (source[key]) env[key] = source[key];
 	return env;
 }
 
@@ -273,10 +277,14 @@ export function runSsh(argv: string[], stdin: string, options: RunOptions): Prom
 	let timedOut = false;
 	let overflow = false;
 	let settled = false;
-	const child = spawn(argv[0], argv.slice(1), { detached: true, shell: false, stdio: ["pipe", "pipe", "pipe"], env: options.env });
+	const child = spawn(argv[0], argv.slice(1), { detached: !windows, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"], env: options.env });
+	const processRef = windows && child.pid !== undefined ? Process.fromPid(child.pid) : undefined;
 	const killGroup = () => {
 		try {
-			if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+			if (windows) {
+				if (processRef) processRef.killTree();
+				else child.kill();
+			} else if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
 		} catch {
 			child.kill("SIGKILL");
 		}

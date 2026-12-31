@@ -11,6 +11,8 @@
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
+import { openPrivate, windows } from "../windows";
+import * as path from "node:path";
 import { looksLikeSecret } from "./secrets";
 
 export const MAX_EVENT_BYTES = 65_536;
@@ -289,7 +291,7 @@ export function verifySignature(secret: Buffer, body: Uint8Array, header: string
 export function openRegular(file: string): { fd: number; stat: fs.Stats } | { error: "symlink" | "not a regular file" | "missing" | "unreadable" } {
 	let fd: number;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		fd = openPrivate(file, fs.constants.O_RDONLY);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return { error: code === "ELOOP" ? "symlink" : code === "ENOENT" ? "missing" : code === "ENXIO" ? "not a regular file" : "unreadable" };
@@ -317,12 +319,12 @@ const currentUid = (): number | undefined => (typeof process.getuid === "functio
  * is removed. The secret is returned to the caller only; no message ever contains it.
  */
 export function readSecretFile(file: string, uid: number | undefined = currentUid()): { ok: true; secret: Buffer } | { ok: false; error: string } {
-	if (!file || file.length > 512 || !file.startsWith("/") || /[\p{Cc}\p{Cf}\s]/u.test(file)) return { ok: false, error: "secret file path must be an absolute path without spaces or control characters" };
+	if (!file || file.length > 512 || !path.isAbsolute(file) || /[\p{Cc}\p{Cf}]/u.test(file) || (!windows && /\s/u.test(file))) return { ok: false, error: "secret file path must be an absolute path without spaces or control characters" };
 	const opened = openRegular(file);
 	if ("error" in opened) return { ok: false, error: opened.error === "symlink" ? "secret file is a symlink; refusing to read it" : opened.error === "missing" ? "secret file does not exist" : opened.error === "unreadable" ? "secret file cannot be read" : "secret file is not a regular file" };
 	try {
-		if (uid !== undefined && opened.stat.uid !== uid) return { ok: false, error: "secret file is not owned by the user running this session" };
-		if ((opened.stat.mode & 0o177) !== 0) return { ok: false, error: "secret file must be mode 0600 or stricter (readable by its owner only); run chmod 600 on it" };
+		if (!windows && uid !== undefined && opened.stat.uid !== uid) return { ok: false, error: "secret file is not owned by the user running this session" };
+		if (!windows && (opened.stat.mode & 0o177) !== 0) return { ok: false, error: "secret file must be mode 0600 or stricter (readable by its owner only); run chmod 600 on it" };
 		if (opened.stat.size > MAX_SECRET_BYTES + 2) return { ok: false, error: `secret file is larger than ${MAX_SECRET_BYTES} bytes` };
 		let bytes = readBounded(opened.fd, MAX_SECRET_BYTES + 3);
 		if (bytes.at(-1) === 0x0a) bytes = bytes.subarray(0, bytes.at(-2) === 0x0d ? -2 : -1);

@@ -9,6 +9,7 @@
  */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
+import { openPrivate, windows } from "../windows";
 import * as path from "node:path";
 import { MAX_EVENT_BYTES, NAME_RE, openRegular, parseJsonBytes, readBounded, validateGeneric, type EventPayload, type RejectReason } from "./events-ingest";
 
@@ -33,13 +34,14 @@ const currentUid = (): number | undefined => (typeof process.getuid === "functio
 export function spoolProblem(dir: string, uid: number | undefined = currentUid()): string | undefined {
 	let info: fs.Stats;
 	try {
+		windows?.check(dir, true);
 		info = fs.lstatSync(dir);
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "spool directory does not exist" : "spool directory cannot be read";
 	}
 	if (info.isSymbolicLink() || !info.isDirectory()) return "spool path is not a directory";
-	if (uid !== undefined && info.uid !== uid) return "spool directory is not owned by the user";
-	if ((info.mode & 0o077) !== 0) return "spool directory is accessible to other users";
+	if (!windows && uid !== undefined && info.uid !== uid) return "spool directory is not owned by the user";
+	if (!windows && (info.mode & 0o077) !== 0) return "spool directory is accessible to other users";
 	return undefined;
 }
 
@@ -68,7 +70,7 @@ export function writeSpoolEvent(home: string, source: string, raw: unknown, now:
 	const name = `ev-${String(now).padStart(13, "0")}-${randomBytes(8).toString("hex")}.json`;
 	const tmp = path.join(dir, `.tmp-${randomBytes(8).toString("hex")}`);
 	try {
-		const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+		const fd = openPrivate(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
 		try {
 			fs.writeFileSync(fd, body);
 		} finally {
@@ -115,8 +117,8 @@ export function scanSpool(dir: string, uid: number | undefined = currentUid(), n
 			continue;
 		}
 		try {
-			if (uid !== undefined && opened.stat.uid !== uid) entries.push({ name, reject: "file not owned by user" });
-			else if ((opened.stat.mode & 0o022) !== 0) entries.push({ name, reject: "file mode unsafe" });
+			if (!windows && uid !== undefined && opened.stat.uid !== uid) entries.push({ name, reject: "file not owned by user" });
+			else if (!windows && (opened.stat.mode & 0o022) !== 0) entries.push({ name, reject: "file mode unsafe" });
 			else if (now - opened.stat.mtimeMs >= MAX_SPOOL_AGE_MS) entries.push({ name, expired: true });
 			else if (opened.stat.size > MAX_EVENT_BYTES) entries.push({ name, reject: "too large" });
 			else entries.push({ name, body: Buffer.from(readBounded(opened.fd, MAX_EVENT_BYTES)) });

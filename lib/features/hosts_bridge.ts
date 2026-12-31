@@ -15,6 +15,8 @@ import * as net from "node:net";
 import * as path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { FileLock } from "@oh-my-pi/pi-natives";
+import { callPipe, livePipe } from "../peer-pipe";
+import { lockKey, openPrivate, windows } from "../windows";
 import { identifyPeers, logicalId, matchesWriter } from "../identity";
 import {
 	BRIDGE_VERSION, HOST_ID_RE, MAX_REQUEST_BYTES, MAX_SESSIONS_LISTED, MAX_TEXT_BYTES, PEER_ID_RE, REMOTE_OPS, REPLAY_MAX, REPLAY_TTL_MS, REQUEST_ID_RE,
@@ -134,7 +136,7 @@ interface Row {
 function readRow(file: string): unknown {
 	let fd: number;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		fd = openPrivate(file, fs.constants.O_RDONLY);
 	} catch {
 		return undefined;
 	}
@@ -163,6 +165,7 @@ function scanRows(home: string): Row[] {
 	const root = peerRoot(home);
 	let files: string[];
 	try {
+		windows?.check(root, true);
 		files = fs.readdirSync(root).filter(file => /^p(?:[0-9a-f]{6}|[0-9a-f]{16})\.json$/.test(file)).slice(0, MAX_ROWS);
 	} catch {
 		return [];
@@ -171,7 +174,8 @@ function scanRows(home: string): Row[] {
 	for (const file of files) {
 		const raw = readRow(path.join(root, file));
 		if (!isRecord(raw) || raw.id !== file.slice(0, -5) || typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0 || typeof raw.name !== "string") continue;
-		if (raw.sock !== path.join(root, `${raw.id}.sock`) || !alive(raw.pid)) continue;
+		if (typeof raw.sock !== "string" || (windows ? !livePipe(root, raw.id, raw.pid, raw) :
+			raw.sock !== path.join(root, `${raw.id}.sock`) || !alive(raw.pid))) continue;
 		rows.push({
 			id: raw.id, name: raw.name, pid: raw.pid, sock: raw.sock,
 			sessionId: typeof raw.sessionId === "string" ? raw.sessionId : "",
@@ -186,6 +190,7 @@ function scanRows(home: string): Row[] {
 
 /** One request line to a session socket, one reply line back (same framing as the extension's own `call`). */
 function callSocket(sock: string, request: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+	if (windows) return callPipe(sock, request, timeoutMs, MAX_REPLY_BYTES);
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 	let buf = "";
 	let done = false;
@@ -220,7 +225,7 @@ function callSocket(sock: string, request: Record<string, unknown>, timeoutMs: n
 async function liveSessions(env: BridgeEnv): Promise<Array<Row & { key: string }>> {
 	const timeout = env.callTimeoutMs ?? CALL_TIMEOUT_MS;
 	const roster = await identifyPeers(scanRows(env.home), async peer => {
-		const lockPath = path.join(peerRoot(env.home), `${peer.id}.lock`);
+		const lockPath = lockKey(path.join(peerRoot(env.home), `${peer.id}.lock`));
 		if (!FileLock.isHeld(lockPath)) return false;
 		const response = await callSocket(peer.sock, { op: "status" }, Math.min(timeout, 1_000));
 		return matchesWriter(peer, response, FileLock.isHeld(lockPath));

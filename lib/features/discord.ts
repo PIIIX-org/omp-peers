@@ -217,7 +217,7 @@ const emptyState = (): DiscordState => ({ version: 1, enabled: false, config: de
 
 const isCount = (v: unknown, max = COUNTER_CAP): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= max;
 const isTime = (v: unknown): v is number => Number.isFinite(v) && (v as number) >= 0;
-const isAbsolutePath = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 1024 && path.isAbsolute(v) && !/[\s\p{Cc}]/u.test(v);
+const isAbsolutePath = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 1024 && path.isAbsolute(v) && !/[\p{Cc}]/u.test(v) && (process.platform === "win32" || !/\s/u.test(v));
 
 export function modeOf(config: Config): "webhook" | "bot" | undefined {
 	if (config.webhookFile) return "webhook";
@@ -938,11 +938,12 @@ async function setCommand(host: FeatureHost, args: string[]): Promise<string> {
 	switch (key) {
 		case "webhook-file":
 		case "bot-token-file": {
-			const value = single();
+			const joined = values.join(" ");
+			const value = process.platform === "win32" && /^"[^"]+"$/.test(joined) ? joined.slice(1, -1) : single();
 			if (value === undefined) return `error: usage: /peers discord set ${key} <absolute path>|none`;
 			const field = key === "webhook-file" ? "webhookFile" : "botTokenFile";
 			if (value === "none") return apply(config => void delete config[field], false, `${key} cleared`);
-			if (!isAbsolutePath(value)) return "error: the path must be absolute, without spaces";
+			if (!isAbsolutePath(value)) return "error: the path must be absolute; quote Windows paths with spaces";
 			const probe: Config = { ...defaults(), ...(field === "webhookFile" ? { webhookFile: value } : { botTokenFile: value, channel: "00000" }) };
 			try {
 				credential(probe);

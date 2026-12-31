@@ -11,6 +11,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { windows } from "../windows";
 import type { Report } from "../reports";
 import { stablePeerId } from "../identity";
 import type { FeatureHost, PeerView } from "./host";
@@ -258,14 +259,17 @@ function upsert(entries: BoardEntry[], entry: BoardEntry): BoardEntry[] {
 function runningSessions(home: string): ReadonlySet<string> | undefined {
 	try {
 		const root = path.join(home, ".omp", "run", "peers");
+		windows?.check(root, true);
 		const running = new Set<string>();
 		for (const file of fs.readdirSync(root)) {
 			const id = file.endsWith(".json") ? file.slice(0, -5) : "";
 			if (!PEER_ID_RE.test(id)) continue;
-			const info = JSON.parse(readRegularFile(path.join(root, file))) as { id?: unknown; pid?: unknown; sessionId?: unknown };
+			const info = JSON.parse(readRegularFile(path.join(root, file))) as { id?: unknown; pid?: unknown; birth?: unknown; sessionId?: unknown };
 			if (!info || info.id !== id || typeof info.pid !== "number" || !Number.isInteger(info.pid) || info.pid <= 0 || info.pid > 2_147_483_647 ||
 				(info.sessionId !== undefined && typeof info.sessionId !== "string")) return undefined;
-			try {
+			if (windows) {
+				if (!info.birth || windows.birth(info.pid) !== info.birth) continue;
+			} else try {
 				process.kill(info.pid, 0);
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code;
