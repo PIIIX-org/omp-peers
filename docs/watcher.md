@@ -16,9 +16,23 @@ The default registry is `$HOME/.omp/run/peers`; lifecycle logs live under `$HOME
 python3 tools/watch.py --home "$HOME" --state-dir "$HOME/.local/state/omp-peer-watcher" --interval 1 --digest-interval 300
 ```
 
-`--interval` controls registry polling. `--digest-interval` controls the minimum spacing between transition digests and the initial batching delay; it defaults to 300 seconds. Both accept finite positive seconds. A digest includes up to 20 pending transitions, including newer transitions that arrived during the batching window. A backlog takes multiple digest intervals to drain; no master or a failed delivery leaves it queued. Explicit reports use the ordinary peer route immediately, outside this cadence. Stop a foreground watcher with Ctrl-C or SIGTERM. A second watcher using the same runtime directory exits with a singleton-lock error. Different state directories have separate locks; do not point two running watchers at the same registry.
+`--interval` controls registry polling. `--digest-interval` controls the minimum spacing between transition digests and the initial batching delay; it defaults to 300 seconds. Both accept finite positive seconds. A digest includes up to 20 pending transitions, including newer transitions that arrived during the batching window. A backlog takes multiple digest intervals to drain; no master or a failed delivery leaves it queued. Explicit reports use the ordinary peer route immediately, outside this cadence. Stop a foreground watcher with Ctrl-C (or SIGTERM on Unix). A second watcher using the same runtime directory exits with a singleton-lock error. Different state directories have separate locks; do not point two running watchers at the same registry.
 
 Termination stops starting status lookups and deliveries, cancels an outstanding acknowledgement read, wakes even a long polling interval, and saves state before releasing the singleton lock. RPCs have a two-second total deadline, including fragmented responses. An unacknowledged or cancelled notification stays in the durable outbox with the same event IDs; an already accepted message whose acknowledgement was lost can be retried, so recipients must still deduplicate by event ID.
+
+## Windows logon
+
+From native PowerShell with 64-bit CPython 3.13, run `py -3 tools/watch.py` for foreground use. The watcher uses the same Windows profile as the linked plugin. It checks the registry ACLs and peer PID, SID and creation time against the local pipe server. Stop with Ctrl+C before enabling logon startup.
+
+```powershell
+py -3 tools/install_watcher.py install
+# Later, to stop supervision and remove the registration:
+py -3 tools/install_watcher.py uninstall
+```
+
+Install is opt-in. It copies the watcher and supervisor into `%USERPROFILE%\.omp-peer-watch`, registers one value (`org.omp-peers.watcher` by default) in the current user's `Software\Microsoft\Windows\CurrentVersion\Run` key, and starts it immediately. No machine service, administrator access or shell startup file is involved. The supervisor restarts a failed worker. An account policy that disables logon programs prevents automatic startup; use foreground mode instead. Use `--state-dir` for a shorter private local directory if the logon command exceeds Windows' limit. A custom `--label` and `--state-dir` must match on uninstall.
+
+Uninstall checks the command, manifest and installed script hashes before requesting cooperative shutdown. It refuses unmanaged files, changed registrations and workers that still hold the singleton lock past the stop deadline. It preserves the outbox and deduplication state by default. `--purge` removes that state too, not unrelated files. Small lock files remain available for safe reuse. To update, uninstall without purging and then install from the new checkout.
 
 ## Install as a macOS user LaunchAgent
 
@@ -102,7 +116,7 @@ The watcher does not rotate launchd output or notification journals. Stop the wa
 
 OMP lifecycle-log names and the `agent_end maintenance routing` metadata are host implementation details, used only for older peers. If a host upgrade changes them, legacy registry busy-to-idle detection still works but can miss short turns between polls. Delayed legacy timestamps outside an observed busy window can prevent cross-source coalescing. Upgraded peers use supported extension lifecycle callbacks and the metadata protocol instead.
 
-## Uninstall
+## Uninstall on macOS
 
 For the default installation:
 
