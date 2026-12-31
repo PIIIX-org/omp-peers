@@ -75,6 +75,43 @@ def foreground(h, master):
     print("PASS real watcher singleton, acknowledgment, outbox commit, next-turn delivery and bounded stop")
 
 
+def inherited_config(h, master):
+    # Operator settings inherit the host profile ACL; peer state must not.
+    config = h.agent / "peers.json"
+    settings = {"board": {"pruneDays": 0, "staleHours": 3}, "audit": {"maxAgeDays": 19},
+                "tiers": {"light": {"model": "smoke/first", "effort": "low"}}}
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    try:
+        handle = winwatch.checked_handle(config)
+    except PermissionError:
+        pass
+    else:
+        winwatch.close(handle)
+        raise AssertionError("the fixture must have an ordinary host ACL, not the plugin-private ACL")
+    board = h.state / "board.json"
+    old = {"session": "p00000000000000ff", "name": "finished", "status": "done", "source": "report",
+           "updatedAt": int((time.time() - 8 * 86400) * 1000), "updatedBy": "p00000000000000ff"}
+    winwatch.write_atomic(board, json.dumps({"version": 1, "entries": [old]}).encode())
+    assert "recorded only" in h.say(master, "/peers board assign worker-b write parser")
+    assert old in read_json(board)["entries"], "pruneDays: 0 must preserve finished work on the next write"
+    listing = h.say(master, "/peers board list")
+    assert "running" in listing and "stale after 3h" in listing
+    assert "maxAgeDays 19" in h.say(master, "/peers audit status")
+    assert "light: smoke/first / low" in h.say(master, "/peers route")
+    settings["board"]["pruneDays"] = 1
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    alias = h.agent / "linked-config"
+    os.link(config, alias)
+    assert "automatic pruning paused" in h.say(master, "/peers board set worker-b blocked")
+    assert old in read_json(board)["entries"], "an unsafe config must not cause fallback pruning"
+    assert "light: @smol / minimal" in h.say(master, "/peers route")
+    alias.unlink()
+    assert "pruned 1 old finished entry" in h.say(master, "/peers board set worker-b in-progress")
+    assert all(row["session"] != old["session"] for row in read_json(board)["entries"])
+    config.unlink()
+    print("PASS inherited peers.json honors board retention, stale threshold, audit limits and routing tiers")
+
+
 def exercise(h):
     master, worker = h.start(), h.start()
     mr, wr = h.row(master), h.row(worker)
@@ -101,8 +138,7 @@ def exercise(h):
     print("PASS two real peers: authorization, master contention, control lock, refuse, pause and protected settings")
 
     assert "added worker-b" in h.say(master, "/peers groups add frontend worker-b")
-    assert "recorded only" in h.say(master, "/peers board assign worker-b write parser")
-    assert "running" in h.say(master, "/peers board list")
+    inherited_config(h, master)
     assert h.say(worker, "/peers locks acquire build").startswith("acquired build")
     assert h.say(master, "/peers locks acquire build").startswith("busy build")
     assert h.say(worker, "/peers locks release build").startswith("released build")

@@ -82,7 +82,7 @@ const LIGHT_RE =
 const DEFAULT_SUB_TIERS: Record<string, Tier> = { scout: "light", sonic: "light", reviewer: "standard", "security-reviewer": "heavy" };
 
 function subTierFor(agent: string, kind: string): { tier: Tier; why: string } {
-	const cfg = readJson<{ subagentTiers?: Record<string, string> }>(path.join(os.homedir(), ".omp", "agent", "peers.json"));
+	const cfg = readJson<{ subagentTiers?: Record<string, string> }>(path.join(os.homedir(), ".omp", "agent", "peers.json"), "config");
 	const pinned = { ...DEFAULT_SUB_TIERS, ...(cfg?.subagentTiers ?? {}) }[agent];
 	if (TIERS.includes(pinned as Tier)) return { tier: pinned as Tier, why: `agent "${agent}"` };
 	if (kind === "eval") return { tier: "light", why: "eval helper" };
@@ -112,7 +112,7 @@ async function operatorPinned(pi: ExtensionAPI, agent: string): Promise<boolean 
 }
 
 function loadTiers(): Record<Tier, TierCfg> {
-	const cfg = readJson<{ tiers?: Partial<Record<Tier, Partial<TierCfg>>> }>(path.join(os.homedir(), ".omp", "agent", "peers.json"));
+	const cfg = readJson<{ tiers?: Partial<Record<Tier, Partial<TierCfg>>> }>(path.join(os.homedir(), ".omp", "agent", "peers.json"), "config");
 	const out = { ...DEFAULT_TIERS };
 	for (const t of TIERS) out[t] = { ...DEFAULT_TIERS[t], ...(cfg?.tiers?.[t] ?? {}) };
 	return out;
@@ -333,9 +333,9 @@ function alive(pid: number): boolean {
 	}
 }
 
-function readJson<T>(file: string): T | undefined {
+function readJson<T>(file: string, source: "private" | "config" = "private"): T | undefined {
 	try {
-		return JSON.parse(readRegularFile(file)) as T;
+		return JSON.parse(readRegularFile(file, source)) as T;
 	} catch {
 		return undefined;
 	}

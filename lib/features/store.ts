@@ -33,10 +33,12 @@ export function privateDir(dir: string): string {
 /**
  * Read a user-writable file without ever blocking: an O_NONBLOCK open, then only a regular file is read. A FIFO (or any other
  * non-regular file) a same-user process planted there is refused with `code: "NOT_REGULAR"` instead of hanging the caller;
- * symlinks are followed as before. Other errors (ENOENT, EACCES, ...) propagate unchanged.
+ * symlinks are followed as before on Unix. On Windows only user-edited peers.json accepts inherited ACLs;
+ * registry, session and feature files require private ACLs. Both reject reparse points and hard links.
  */
-export function readRegularFile(file: string): string {
-	const fd = windows ? openPrivate(file, fs.constants.O_RDONLY) : fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+export function readRegularFile(file: string, source: "private" | "config" = "private"): string {
+	const fd = !windows ? fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+		: source === "config" ? windows.openInput(file) : openPrivate(file, fs.constants.O_RDONLY);
 	try {
 		if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error("not a regular file"), { code: "NOT_REGULAR" });
 		return fs.readFileSync(fd, "utf8");

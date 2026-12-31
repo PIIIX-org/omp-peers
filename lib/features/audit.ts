@@ -330,7 +330,7 @@ export function loadSettings(home: string): AuditSettings {
 	const settings: AuditSettings = { maxBytes: DEFAULT_MAX_BYTES, maxAgeDays: DEFAULT_MAX_AGE_DAYS, warnings: [] };
 	let text: string;
 	try {
-		text = readRegularFile(peersConfigFile(home));
+		text = readRegularFile(peersConfigFile(home), "config");
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "NOT_REGULAR") settings.warnings.push("peers.json is not a regular file; audit limits use their defaults");

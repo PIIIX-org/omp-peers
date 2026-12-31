@@ -34,12 +34,14 @@ test("an added Everyone read ACE, hard links, junctions, ADS and device paths ar
 	const link = path.join(root, "other");
 	fs.linkSync(credential, link);
 	expect(() => readSecretFile(credential)).toThrow();
+	expect(() => readRegularFile(link, "config")).toThrow();
 	fs.unlinkSync(link);
 	const junction = path.join(home, "junction");
 	fs.symlinkSync(root, junction, "junction");
 	expect(() => privateDir(path.join(junction, "child"))).toThrow();
 	expect(fs.existsSync(path.join(root, "child"))).toBe(false);
 	expect(() => readRegularFile(path.join(junction, "local key"))).toThrow();
+	expect(() => readRegularFile(path.join(junction, "local key"), "config")).toThrow();
 	expect(() => readRegularFile(credential + ":other")).toThrow();
 	expect(() => readRegularFile(path.join(root, "NUL"))).toThrow();
 	for (const file of [credential, privateDir(path.join(home, "other dir"))]) {
@@ -47,6 +49,7 @@ test("an added Everyone read ACE, hard links, junctions, ADS and device paths ar
 		expect(result.exitCode).toBe(0);
 		if (file === credential) {
 			expect(() => readSecretFile(file)).toThrow();
+			expect(() => readRegularFile(file)).toThrow();
 			expect(readHmac(file).ok).toBe(false);
 		} else expect(() => privateDir(file)).toThrow();
 	}
