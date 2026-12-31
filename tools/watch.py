@@ -37,7 +37,7 @@ class PeerPaused(ConnectionError):
     """The peer is explicitly paused: its wake gate refused the request. Not a fault; retry after it resumes."""
 
 
-def open_regular(path):
+def open_regular(path, *, host_log=False):
     """Open `path` for reading without ever blocking: O_NONBLOCK, then only a regular file is accepted.
 
     A FIFO planted by a same-user process would otherwise hang the watcher in open() or read(); it is refused with OSError,
@@ -45,7 +45,7 @@ def open_regular(path):
     """
     if os.name == "nt":
         try:
-            return winwatch.private_file(path)
+            return winwatch.host_log(path) if host_log else winwatch.private_file(path)
         except ValueError as error:
             raise OSError(errno.EINVAL, "unsafe path") from error
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -267,6 +267,8 @@ class Watcher:
                 return
         for path in sorted((self.registry / "notifications").glob("*.jsonl")):
             try:
+                if os.name == "nt":
+                    winwatch.local(path)
                 info = path.stat()
                 cursor = self.state["cursors"].get(str(path))
                 # Bound first-install receipt history; old end records still fail the baseline check.
@@ -340,6 +342,8 @@ class Watcher:
             metadata_healthy = any(peer["pid"] == pid and peer.get("notificationVersion") == 1 for peer in peers)
             for path in sorted(self.log_dir.glob("omp.*." + str(pid) + ".log")):
                 try:
+                    if os.name == "nt":
+                        winwatch.local(path)
                     info = path.stat()
                     cursor = self.state["cursors"].get(str(path))
                     if metadata_healthy:
@@ -353,7 +357,7 @@ class Watcher:
                         position = info.st_size if baseline else 0
                     else:
                         position = cursor[1] if cursor[0] == info.st_ino and cursor[1] <= info.st_size else 0
-                    with open_regular(path) as source:
+                    with open_regular(path, host_log=True) as source:
                         source.seek(position)
                         for _ in range(2000):
                             start = source.tell()

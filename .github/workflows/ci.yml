@@ -89,6 +89,10 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
         timeout-minutes: 5
         run: python -u tests/windows_smoke.py
+      - name: Exercise Windows path refusal, lifecycle fallback and cancelled or partial replies
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
+        timeout-minutes: 2
+        run: python -u tests/windows_watcher.py
       - name: Exercise opt-in current-user watcher startup and removal
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
         timeout-minutes: 3

@@ -51,19 +51,20 @@ def require(ok):
         raise c.WinError(c.get_last_error())
 
 
-def token_user(process):
+def token_user(process, field=1):
     token = HANDLE()
     require(get_token(process, 8, c.byref(token)))  # TOKEN_QUERY
     try:
         buffer = c.create_string_buffer(128)
-        require(token_info(token, 1, buffer, len(buffer), c.byref(DWORD())))
-        return buffer  # TOKEN_USER owns the SID pointed to by its first field.
+        require(token_info(token, field, buffer, len(buffer), c.byref(DWORD())))
+        return buffer  # TOKEN_USER and TOKEN_OWNER own the SID in their first field.
     finally:
         close(token)
 
 
 USER = token_user(-1)
 SID = PTR.from_buffer(USER)
+DEFAULT_OWNER = token_user(-1, 4)  # TokenOwner; elevated tokens may default to Administrators.
 
 
 def attributes():
@@ -111,7 +112,7 @@ def check_acl(handle, directory):
         free(descriptor)
 
 
-def checked_handle(path, *, directory=False, mode=3):
+def checked_handle(path, *, directory=False, mode=3, host_log=False):
     # OPEN_EXISTING (3), OPEN_ALWAYS (4) or CREATE_NEW (1). Open the reparse
     # point itself, never its target. Check the descriptor of this very handle.
     local(path, missing=mode != 3)
@@ -124,7 +125,20 @@ def checked_handle(path, *, directory=False, mode=3):
         if attrs:
             free(attrs.descriptor)
     try:
-        check_acl(handle, directory)
+        if host_log:
+            # OMP, not the plugin, creates these logs with inherited permissions.
+            # Only read a log owned by this account or its default token owner.
+            owner, descriptor = PTR(), PTR()
+            status = security_info(handle, 1, 1, c.byref(owner), None, None, None, c.byref(descriptor))
+            if status:
+                raise c.WinError(status)
+            try:
+                if not owner or not (equal(SID, owner) or equal(PTR.from_buffer(DEFAULT_OWNER), owner)):
+                    raise PermissionError("unexpected lifecycle log owner")
+            finally:
+                free(descriptor)
+        else:
+            check_acl(handle, directory)
         return handle
     except BaseException:
         close(handle)
@@ -160,6 +174,15 @@ def private_file(path, mode="rb", *, exclusive=False):
     check_directory(path.parent)
     writing = mode != "rb"
     handle = checked_handle(path, mode=1 if exclusive else 4 if writing else 3)
+    return regular_file(path, handle, mode)
+
+
+def host_log(path):
+    return regular_file(path, checked_handle(path, host_log=True), "rb")
+
+
+def regular_file(path, handle, mode):
+    writing = mode != "rb"
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDWR if writing else os.O_RDONLY))
     except BaseException:

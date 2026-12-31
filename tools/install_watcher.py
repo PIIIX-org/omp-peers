@@ -184,13 +184,13 @@ def main():
     home = Path.home().absolute()
     state_dir = (args.state_dir or home / ".omp-peer-watch").expanduser().absolute()
     python = args.python.expanduser().absolute()
-    if args.action == "install" and (not python.is_file() or not os.access(python, os.X_OK)):
-        parser.error("--python must identify an executable Python 3 interpreter")
     try:
         if os.name == "nt":
             from win_startup import manage
             manage(args.action, home, state_dir, args.label, python, args.digest_interval, args.purge)
         elif args.action == "install":
+            if not python.is_file() or not os.access(python, os.X_OK):
+                parser.error("--python must identify an executable Python 3 interpreter")
             install(home, state_dir, args.label, python, args.digest_interval)
         else:
             uninstall(home, state_dir, args.label, args.purge)

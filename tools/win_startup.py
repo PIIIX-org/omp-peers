@@ -87,11 +87,11 @@ def verify(root, key, label=None):
 def install(home, root, label, python, interval, key):
     if registration(key, label) is not None:
         raise ValueError("refusing to overwrite an existing logon registration")
-    win.local(python)
-    windowless = python.with_name("pythonw.exe")
-    if python.name.lower() == "python.exe" and windowless.is_file():
-        python = windowless
-        win.local(python)
+    if python.name.lower() == "python.exe":
+        windowless = python.with_name("pythonw.exe")
+        win.local(windowless, missing=True)
+        if windowless.is_file():
+            python = windowless
     argv = command(root, python)
     value = subprocess.list2cmdline(argv)
     if len(value.encode("utf-16-le")) > 518:
@@ -150,9 +150,15 @@ def uninstall(root, label, purge, key):
 
 
 def manage(action, home, root, label, python, interval, purge):
-    if action == "uninstall" and not root.is_dir():
-        raise ValueError("no installation at that state directory")
-    win.private_directory(root)
+    # Validate the drive and every component before is_file, access, is_dir,
+    # etc. A metadata probe on a UNC path could itself initiate SMB traffic.
+    if action == "uninstall":
+        win.check_directory(root)
+    else:
+        win.local(python)
+        if not python.is_file() or not os.access(python, os.X_OK):
+            raise ValueError("--python must identify an executable Python 3 interpreter")
+        win.private_directory(root)
     with lease(root / "install.lock"), winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN, 0,
                                                           winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
         if action == "install":
