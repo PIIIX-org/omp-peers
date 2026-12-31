@@ -48,7 +48,7 @@ def main():
     if not OMP:
         raise SystemExit("Install OMP before running this smoke test.")
     peers = []
-    with tempfile.TemporaryDirectory(prefix="opr-", dir="/tmp") as root:
+    with tempfile.TemporaryDirectory(prefix="opr-", dir=None if os.name == "nt" else "/tmp") as root:
         home = Path(root)
         agent = home / ".omp/agent"
         agent.mkdir(parents=True)
@@ -106,14 +106,25 @@ def main():
             assert any(m.get("customType") == "peer-routing" and m.get("display") is True
                        and "smoke/first -> smoke/second" in str(m.get("content")) for m in messages), messages
             # Notification RPC intentionally rejects negative acknowledgements; inspect this failure directly.
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(2)
-                connection.connect(receiver["sock"])
-                connection.sendall(json.dumps({"op": "prompt", "from": {"id": sender["id"]},
-                                               "text": "Must never dispatch", "tier": "heavy", "overridePin": True,
-                                               "model": "nonexistent/model", "effort": "max"}).encode() + b"\n")
-                with connection.makefile("rb") as source:
-                    response = json.loads(source.readline())
+            request = {"op": "prompt", "from": {"id": sender["id"]}, "text": "Must never dispatch",
+                       "tier": "heavy", "overridePin": True, "model": "nonexistent/model", "effort": "max"}
+            if os.name == "nt":
+                import time
+                import winwatch
+                deadline = time.monotonic() + 2
+                def remaining():
+                    seconds = deadline - time.monotonic()
+                    if seconds <= 0:
+                        raise TimeoutError("routing reply timed out")
+                    return seconds
+                response = json.loads(winwatch.exchange(receiver, request, remaining))
+            else:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(2)
+                    connection.connect(receiver["sock"])
+                    connection.sendall(json.dumps(request).encode() + b"\n")
+                    with connection.makefile("rb") as source:
+                        response = json.loads(source.readline())
             assert response["ok"] is False and "unavailable model" in response["error"], response
             after = status()
             assert (after["model"], after["effort"], after["routingPolicy"]) == (

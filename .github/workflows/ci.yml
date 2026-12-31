@@ -13,9 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
-    name: ci
-    runs-on: ubuntu-24.04
+  platforms:
+    name: ${{ matrix.os }} / native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
@@ -25,7 +31,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Scan repository for private material
-        run: python3 scripts/leak_scan.py
+        run: python scripts/leak_scan.py
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
@@ -46,22 +52,49 @@ jobs:
       - name: Check duplicate peer identity regressions
         run: npm run test:identity
       - name: Check feature store and standing rules
+        if: runner.os != 'Windows'
         run: npm run test:features
       - name: Compile Python and run watcher, routing and scanner tests
+        if: runner.os != 'Windows'
         env:
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/omp-peers-pycache
         run: |
           python3 -m py_compile tools/watch.py tools/install_watcher.py tests/smoke.py tests/activity_smoke.py tests/routing_smoke.py tests/features_smoke.py tests/scenarios/*.py tests/test_routing.py tests/test_watcher.py tests/test_leak_scan.py scripts/leak_scan.py
           npm run test:watcher
       - name: Exercise two real pinned OMP processes without provider calls
+        if: runner.os != 'Windows'
         timeout-minutes: 5
         run: npm run test:smoke
       - name: Exercise real session jobs without model turns
+        if: runner.os != 'Windows'
         timeout-minutes: 5
         run: npm run test:activity-smoke
       - name: Exercise actual OMP pin and upstream routing with a loopback fake gateway
         timeout-minutes: 5
-        run: npm run test:routing-smoke
+        run: python tests/routing_smoke.py
       - name: Exercise feature scenarios in real pinned OMP processes with a loopback fake gateway
+        if: runner.os != 'Windows'
         timeout-minutes: 15
         run: npm run test:features-smoke
+      - name: Check native Windows privacy, state, child supervision and offline guard
+        if: runner.os == 'Windows'
+        run: bun test tests/windows_native.test.ts
+      - name: Exercise published Windows OMP peers, plugin link and foreground watcher
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: python -u tests/windows_smoke.py
+      - name: Exercise opt-in current-user watcher startup and removal
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: python -u tests/windows_startup.py
+
+  ci:
+    name: ci
+    needs: platforms
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every native platform
+        env:
+          RESULT: ${{ needs.platforms.result }}
+        run: test "$RESULT" = success

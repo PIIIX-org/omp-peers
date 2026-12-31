@@ -39,12 +39,36 @@ export default function fixture(pi) {
 
 GUARD_REFUSAL = "network guard: refused"
 GUARD_PRELOAD = str(REPO / "tests" / "netguard.ts")
+# Execute the locked, published CLI directly on Windows: never invoke npm's
+# .cmd shim through a shell or rely on BUN_OPTIONS parsing paths with spaces.
+WINDOWS = os.name == "nt"
+CLI = REPO / "node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js"
+if WINDOWS:
+    OMP = shutil.which("bun")
+OMP_ARGV = [OMP, "--preload", GUARD_PRELOAD, str(CLI)] if WINDOWS else [OMP]
+
+
+def isolated_env(env):
+    if not WINDOWS:
+        return env
+    home = Path(env["HOME"])
+    runtime = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "ComSpec", "PATHEXT") if key in os.environ}
+    return {**runtime, **env, "USERPROFILE": str(home), "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[2:],
+            "APPDATA": str(home / "Roaming"), "LOCALAPPDATA": str(home / "Local"), "PYTHONUTF8": "1",
+            "TEMP": str(home), "TMP": str(home)}
 
 
 def plugin_link(env, cwd):
     """`omp plugin link` under the guard (BUN_OPTIONS preload: the subcommand takes no `-e`); fails on any refusal."""
-    result = subprocess.run([OMP, "plugin", "link", str(REPO)], env={**env, "BUN_OPTIONS": "--preload " + GUARD_PRELOAD},
-                            cwd=cwd, capture_output=True, text=True, timeout=60)
+    env = isolated_env(env)
+    if WINDOWS:
+        check = subprocess.run([OMP, "--preload", GUARD_PRELOAD, "-e", 'console.log(require("node:os").homedir())'],
+                               env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        assert Path(check.stdout.strip()) == Path(env["HOME"]) and GUARD_REFUSAL not in check.stderr
+    else:
+        env = {**env, "BUN_OPTIONS": "--preload " + GUARD_PRELOAD}
+    result = subprocess.run([*OMP_ARGV, "plugin", "link", str(REPO)], env=env,
+                            cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert GUARD_REFUSAL not in result.stdout + result.stderr, "plugin link attempted outbound network access:\n" + result.stderr
     return result
@@ -58,12 +82,12 @@ class Peer:
         # Every OMP the smoke harnesses start refuses non-loopback connections (tests/netguard.ts).
         guard = ["-e", str(REPO / "tests" / "netguard_ext.ts")]
         self.proc = subprocess.Popen(
-            [OMP, "--mode", "rpc", "--no-title", "--no-tools",
+            [*OMP_ARGV, "--mode", "rpc", "--no-title", "--no-tools",
              "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
              "--model", "smoke/first", "--system-prompt", "Offline plugin smoke.",
              *session_args, *guard, *extra_args],
-            env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
+            env=isolated_env(env), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         self.errors = []
         self.readers = [
