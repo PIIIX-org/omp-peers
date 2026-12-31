@@ -943,7 +943,7 @@ async function setCommand(host: FeatureHost, args: string[]): Promise<string> {
 			if (value === undefined) return `error: usage: /peers discord set ${key} <absolute path>|none`;
 			const field = key === "webhook-file" ? "webhookFile" : "botTokenFile";
 			if (value === "none") return apply(config => void delete config[field], false, `${key} cleared`);
-			if (!isAbsolutePath(value)) return "error: the path must be absolute; quote Windows paths with spaces";
+			if (!isAbsolutePath(value)) return process.platform === "win32" ? "error: the path must be absolute; quote Windows paths with spaces" : "error: the path must be absolute, without spaces";
 			const probe: Config = { ...defaults(), ...(field === "webhookFile" ? { webhookFile: value } : { botTokenFile: value, channel: "00000" }) };
 			try {
 				credential(probe);

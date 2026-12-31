@@ -40,6 +40,7 @@ jobs:
         with:
           bun-version: '1.4.4'
       - name: Install locked tooling and published OMP host
+        id: host
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Typecheck against the published host API
         run: npm run typecheck
@@ -77,14 +78,14 @@ jobs:
         timeout-minutes: 15
         run: npm run test:features-smoke
       - name: Check native Windows privacy, state, child supervision and offline guard
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
         run: bun test tests/windows_native.test.ts
       - name: Exercise published Windows OMP peers, plugin link and foreground watcher
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
         timeout-minutes: 5
         run: python -u tests/windows_smoke.py
       - name: Exercise opt-in current-user watcher startup and removal
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.host.outcome == 'success' }}
         timeout-minutes: 3
         run: python -u tests/windows_startup.py
 

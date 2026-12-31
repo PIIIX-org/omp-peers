@@ -62,9 +62,21 @@ def plugin_link(env, cwd):
     """`omp plugin link` under the guard (BUN_OPTIONS preload: the subcommand takes no `-e`); fails on any refusal."""
     env = isolated_env(env)
     if WINDOWS:
-        check = subprocess.run([OMP, "--preload", GUARD_PRELOAD, "-e", 'console.log(require("node:os").homedir())'],
-                               env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
-        assert Path(check.stdout.strip()) == Path(env["HOME"]) and GUARD_REFUSAL not in check.stderr
+        # The published host refreshes uncached keyless catalogues in the
+        # background. Disable non-fixture providers in this synthetic profile,
+        # not in the guard; a single attempted outbound connection still fails.
+        probe = ('import { STARTUP_MODEL_CACHE_PROVIDER_IDS as ids } from '
+                 '"@oh-my-pi/pi-coding-agent/config/model-provider-discovery"; '
+                 'console.log(JSON.stringify([require("node:os").homedir(), ids]))')
+        check = subprocess.run([OMP, "--preload", GUARD_PRELOAD, "-e", probe], env=env, cwd=REPO,
+                               capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        home, providers = json.loads(check.stdout)
+        assert Path(home) == Path(env["HOME"]) and providers and GUARD_REFUSAL not in check.stderr
+        agent = Path(env["PI_CODING_AGENT_DIR"])
+        models = (agent / "models.yml").read_text(encoding="utf-8")
+        disabled = [name for name in providers if f"  {name}:" not in models.splitlines()]
+        with (agent / "config.yml").open("a", encoding="utf-8") as config:
+            config.write("\ndisabledProviders: " + json.dumps(disabled) + "\n")
     else:
         env = {**env, "BUN_OPTIONS": "--preload " + GUARD_PRELOAD}
     result = subprocess.run([*OMP_ARGV, "plugin", "link", str(REPO)], env=env,
