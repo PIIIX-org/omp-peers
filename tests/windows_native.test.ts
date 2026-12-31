@@ -109,7 +109,7 @@ test("only local ssh.exe resolves; processes receive literal argv, bounded outpu
 	const result = await run(`console.log(${JSON.stringify(literal)})`);
 	expect(result.stdout.trim()).toBe(literal);
 	expect(result.exitCode).toBe(0);
-	expect((await run('console.log("x".repeat(8192));setInterval(() => {}, 1000)')).overflow).toBe(true);
+	expect(await run('console.log("x".repeat(8192));setInterval(() => {}, 1000)')).toMatchObject({ overflow: true, timedOut: false });
 	const timed = await run(`const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {stdout: "inherit"}); console.log(child.pid); setInterval(() => {}, 1000)`, 1800);
 	expect(timed.timedOut).toBe(true);
 	expect(Number(timed.stdout)).toBeGreaterThan(0);
