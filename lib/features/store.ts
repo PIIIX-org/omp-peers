@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import { FileLock } from "@oh-my-pi/pi-natives";
+import { lockKey, openPrivate, windows } from "../windows";
 
 export const LOCK_TIMEOUT_MS = 10_000;
 
@@ -21,6 +22,7 @@ export function stateRoot(home: string): string {
 
 /** Create `dir` (and parents) owner-only; refuse a symlink or non-directory in its place. */
 export function privateDir(dir: string): string {
+	if (windows) { windows.mkdir(dir); return dir; }
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const info = fs.lstatSync(dir);
 	if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`${path.basename(dir)} is not a private directory; refusing to use it`);
@@ -34,7 +36,7 @@ export function privateDir(dir: string): string {
  * symlinks are followed as before. Other errors (ENOENT, EACCES, ...) propagate unchanged.
  */
 export function readRegularFile(file: string): string {
-	const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+	const fd = windows ? openPrivate(file, fs.constants.O_RDONLY) : fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 	try {
 		if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error("not a regular file"), { code: "NOT_REGULAR" });
 		return fs.readFileSync(fd, "utf8");
@@ -51,7 +53,7 @@ export function readState<T>(file: string, fallback: () => T, validate: (value: 
 	let text: string;
 	try {
 		// O_NONBLOCK: opening a same-user FIFO must fail fast instead of blocking every caller. Only regular files are read.
-		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		const fd = openPrivate(file, fs.constants.O_RDONLY);
 		try {
 			if (!fs.fstatSync(fd).isFile()) throw new Error(`${path.basename(file)} is not a regular file; refusing to read it`);
 			text = fs.readFileSync(fd, "utf8");
@@ -80,7 +82,7 @@ export function readState<T>(file: string, fallback: () => T, validate: (value: 
 function writeAtomic(file: string, value: unknown): void {
 	const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
-		const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+		const fd = openPrivate(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
 		try {
 			fs.writeFileSync(fd, `${JSON.stringify(value, null, "\t")}\n`);
 			fs.fsyncSync(fd);
@@ -96,8 +98,9 @@ function writeAtomic(file: string, value: unknown): void {
 
 export async function acquire(lockPath: string, timeoutMs: number): Promise<FileLock> {
 	const deadline = Date.now() + timeoutMs;
+	const key = lockKey(lockPath);
 	for (let attempt = 0; ; attempt++) {
-		const lock = FileLock.tryAcquire(lockPath);
+		const lock = FileLock.tryAcquire(key);
 		if (lock.acquired) return lock;
 		if (Date.now() >= deadline) throw new Error(`${path.basename(lockPath)} is busy; another process holds the state lock`);
 		const { promise, resolve } = Promise.withResolvers<void>();

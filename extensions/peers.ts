@@ -5,7 +5,7 @@
  * peers — cross-session messaging + master-session control for omp.
  *
  * Every top-level omp process on this machine:
- *   - publishes ~/.omp/run/peers/<id>.json (registry) and listens on <id>.sock (Unix socket, 0600),
+ *   - publishes ~/.omp/run/peers/<id>.json and listens on a private Unix socket or same-user Windows named pipe,
  *   - can message any other peer (`peers_send`, `/peers msg`),
  *   - can claim the single "master" role (`/peers master`); the master can prompt, abort, compact,
  *     re-model, rename, tail, and shut down every other peer (`peers_control`, `/peers do`, `/peers`).
@@ -33,7 +33,9 @@ import { autoCompactRuntime } from "../lib/features/autocompact";
 import { auditLog, classifyResponse, newRequestId, validRequestId, type AuditInput } from "../lib/features/audit";
 import type { FeatureHost, ModelApply, ModelCheck, SendResult } from "../lib/features/host";
 import { CONTROL_OPS, groupTargeting, groupsOf } from "../lib/features/groups";
-import { readRegularFile } from "../lib/features/store";
+import { privateDir, readRegularFile } from "../lib/features/store";
+import { lockKey, openPrivate, windows } from "../lib/windows";
+import { callPipe, listenPipe, livePipe, pipeName, type PeerListener } from "../lib/peer-pipe";
 import { NEUTRAL_RESUME_HINT, pauseAfterRestart, pauseSession, readPause, resumeHint, restartDecision, restartNotice, RESTART_REASON, RESUME_REFUSED, resumeSession, SUBAGENT_RESUME_ERROR, wakeGate, type PauseBy, type PauseView, type SavedRun } from "../lib/features/pause";
 import { readRemoteMessage } from "../lib/features/hosts_wire";
 import { frameFor as eventFrameFor, GUARD_CANCELLED, readEnvelope, type EventEnvelope } from "../lib/features/events-wire";
@@ -136,6 +138,7 @@ function routeFor(text: string, tier?: string): { tier: string; reason: string; 
 interface PeerInfo extends PeerActivity {
 	id: string;
 	pid: number;
+	birth?: string;
 	instance: string;
 	name: string;
 	cwd: string;
@@ -204,7 +207,7 @@ const state = {
 	manager: undefined as object | undefined,
 	identityError: "",
 	startedAt: new Date().toISOString(),
-	server: undefined as net.Server | undefined,
+	server: undefined as PeerListener | undefined,
 	ctx: undefined as ExtensionContext | undefined,
 	inbound: (process.env.OMP_PEERS_INBOUND === "refuse" ? "refuse" : "accept") as "accept" | "refuse",
 	control: true,
@@ -231,7 +234,8 @@ const state = {
 	restartWarned: "",
 };
 let exitHooked = false;
-const sockPath = () => path.join(ROOT, `${state.id}.sock`);
+const birth = windows?.birth(process.pid);
+const sockPath = () => windows ? pipeName(ROOT, state.id, state.instance) : path.join(ROOT, `${state.id}.sock`);
 const infoPath = (id: string) => path.join(ROOT, `${id}.json`);
 const sessionPath = () => path.join(SESSION_ROOT, `${state.id}.json`);
 
@@ -263,7 +267,7 @@ function claimMaster(): string | undefined {
 	if (state.masterLock && current !== state.id) releaseMaster();
 	if (current === state.id && state.masterLock?.acquired) return;
 	if (current) return `master already held by ${current}; ask that session to /peers release`;
-	const lock = FileLock.tryAcquire(MASTER_LOCK);
+	const lock = FileLock.tryAcquire(lockKey(MASTER_LOCK));
 	if (!lock.acquired) return "master claim in progress; retry after the next refresh";
 	// Recheck legacy masters which do not hold the kernel lock.
 	if (masterId()) {
@@ -294,11 +298,10 @@ function bindIdentity(sessionId: string): void {
 	state.restartPending = false;
 	state.restartSettling = undefined;
 	state.identityError = "";
-	for (const dir of [ROOT, SESSION_ROOT]) {
-		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		fs.chmodSync(dir, 0o700);
-	}
-	const lock = FileLock.tryAcquire(path.join(ROOT, `${state.id}.lock`));
+	privateDir(ROOT);
+	privateDir(SESSION_ROOT);
+	if (windows && !birth) throw new Error("cannot establish Windows peer process identity");
+	const lock = FileLock.tryAcquire(lockKey(path.join(ROOT, `${state.id}.lock`)));
 	if (!lock.acquired) {
 		state.identityError = `session already owned by another process (${state.id}); no peer server or master claim started`;
 		return;
@@ -342,7 +345,7 @@ function readJson<T>(file: string): T | undefined {
 function writeJson(file: string, value: unknown): void {
 	const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
-		const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+		const fd = openPrivate(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
 		try {
 			// writeFileSync loops until everything is written; a single writeSync could short-write on a full disk and rename half a JSON.
 			fs.writeFileSync(fd, JSON.stringify(value));
@@ -384,6 +387,7 @@ function selfInfo(pi: ExtensionAPI): PeerInfo {
 		id: state.id,
 		instance: state.instance,
 		pid: process.pid,
+		birth,
 		name: pi.getSessionName() || state.saved.name || path.basename(ctx?.cwd ?? process.cwd()),
 		cwd: ctx?.cwd ?? process.cwd(),
 		sessionId: ctx?.sessionManager.getSessionId() ?? "",
@@ -413,7 +417,7 @@ function selfInfo(pi: ExtensionAPI): PeerInfo {
 }
 
 function publish(pi: ExtensionAPI): void {
-	if (!state.server) return;
+	if (!state.server || (windows && !state.server.listening)) return;
 	try {
 		const name = pi.getSessionName();
 		if (name && name !== state.saved.name) state.saved.name = name;
@@ -426,15 +430,18 @@ function publish(pi: ExtensionAPI): void {
 
 function masterId(): string | undefined {
 	const m = readJson<{ id: string; pid: number; instance?: string }>(MASTER_FILE);
-	if (!m || !/^p(?:[0-9a-f]{6}|[0-9a-f]{16})$/.test(m.id) || !alive(m.pid)) return undefined;
+	if (!m || !/^p(?:[0-9a-f]{6}|[0-9a-f]{16})$/.test(m.id) || (!windows && !alive(m.pid))) return undefined;
 	const peer = readJson<PeerInfo>(infoPath(m.id));
 	if (!peer || peer.pid !== m.pid || (m.instance && peer.instance !== m.instance)) return undefined;
+	if (windows && (peer.id !== m.id || m.instance !== peer.instance || !livePipe(ROOT, m.id, m.pid, peer) ||
+		!FileLock.isHeld(lockKey(MASTER_LOCK)) || !FileLock.isHeld(lockKey(path.join(ROOT, `${m.id}.lock`))))) return undefined;
 	return m.id;
 }
 
 function scanPeers(): PeerInfo[] {
 	let files: string[] = [];
 	try {
+		windows?.check(ROOT, true);
 		files = fs.readdirSync(ROOT).filter(f => /^p(?:[0-9a-f]{6}|[0-9a-f]{16})\.json$/.test(f));
 	} catch {
 		return [];
@@ -443,12 +450,14 @@ function scanPeers(): PeerInfo[] {
 	for (const f of files) {
 		const info = readJson<PeerInfo>(path.join(ROOT, f));
 		if (!info || info.id !== f.slice(0, -5) || typeof info.pid !== "number" || typeof info.sock !== "string" || typeof info.name !== "string") continue;
-		if (!alive(info.pid)) {
-			const lock = FileLock.tryAcquire(path.join(ROOT, `${info.id}.lock`));
+		if (windows ? !livePipe(ROOT, info.id, info.pid, info) : !alive(info.pid)) {
+			const lock = FileLock.tryAcquire(lockKey(path.join(ROOT, `${info.id}.lock`)));
 			if (!lock.acquired) continue;
 			try {
+				const current = readJson<PeerInfo>(path.join(ROOT, f));
+				if (current?.instance !== info.instance || current?.pid !== info.pid) continue;
 				fs.rmSync(path.join(ROOT, f), { force: true });
-				fs.rmSync(info.sock, { force: true });
+				if (!windows && info.sock === path.join(ROOT, `${info.id}.sock`)) fs.rmSync(info.sock, { force: true });
 			} finally {
 				lock.release();
 			}
@@ -461,7 +470,7 @@ function scanPeers(): PeerInfo[] {
 
 async function listPeers(): Promise<Array<PeerInfo & IdentityStatus>> {
 	return identifyPeers(scanPeers(), async peer => {
-		const lockPath = path.join(ROOT, `${peer.id}.lock`);
+		const lockPath = lockKey(path.join(ROOT, `${peer.id}.lock`));
 		if (!FileLock.isHeld(lockPath)) return false;
 		const response = peer.id === state.id && peer.instance === state.instance
 			? { ok: true, sessionOwner: state.sessionLock?.acquired === true,
@@ -482,6 +491,7 @@ async function resolveTargets(spec: string, op: string): Promise<{ peers: Array<
 }
 
 function call(peer: PeerInfo, req: Req, timeoutMs = 10_000): Promise<Record<string, unknown>> {
+	if (windows) return callPipe(peer.sock, req, timeoutMs, MAX_LINE);
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 	let buf = "";
 	let done = false;
@@ -883,8 +893,22 @@ async function handleAudited(pi: ExtensionAPI, req: Req): Promise<Record<string,
 
 function startServer(pi: ExtensionAPI): void {
 	if (state.server || !state.sessionLock?.acquired) return;
-	fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
-	fs.chmodSync(ROOT, 0o700);
+	privateDir(ROOT);
+	if (windows) {
+		state.server = listenPipe(sockPath(), MAX_LINE, async line => {
+			let req: Req;
+			try { req = JSON.parse(line); } catch { return JSON.stringify({ ok: false, error: "bad request" }); }
+			return JSON.stringify(await handleAudited(pi, req).catch(e => ({ ok: false, error: String(e?.message ?? e) })));
+		}, () => {
+			publish(pi);
+			if (state.saved.restoreMaster) claimMaster();
+		}, () => {
+			state.server?.close();
+			state.server = undefined;
+			state.ctx?.ui.notify("peers: private Windows pipe unavailable; will retry on refresh", "error");
+		});
+		return;
+	}
 	fs.rmSync(sockPath(), { force: true });
 	const server = net.createServer(conn => {
 		let buf = "";
@@ -927,7 +951,7 @@ function teardown(clean = true): void {
 	if (state.server) {
 		state.server.close();
 		state.server = undefined;
-		fs.rmSync(sockPath(), { force: true });
+		if (!windows) fs.rmSync(sockPath(), { force: true });
 		fs.rmSync(infoPath(state.id), { force: true });
 	}
 	if (state.sessionLock?.acquired && clean) {
