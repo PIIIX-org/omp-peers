@@ -71,6 +71,11 @@ jobs:
         timeout-minutes: 5
         run: npm run test:activity-smoke
       - name: Exercise actual OMP pin and upstream routing with a loopback fake gateway
+        if: runner.os != 'Windows'
+        timeout-minutes: 5
+        run: npm run test:routing-smoke
+      - name: Exercise Windows pin and upstream routing with a loopback fake gateway
+        if: runner.os == 'Windows'
         timeout-minutes: 5
         run: python tests/routing_smoke.py
       - name: Exercise feature scenarios in real pinned OMP processes with a loopback fake gateway

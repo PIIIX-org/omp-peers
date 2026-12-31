@@ -44,6 +44,18 @@ def contents(path):
         return source.read()
 
 
+def worker_identity(path, supervisor):
+    # A stale ready file is not proof: validate both processes, including PID
+    # reuse. The shared-delete read handle never blocks the next atomic publish.
+    try:
+        status = json.loads(contents(path))
+    except FileNotFoundError:
+        return None
+    if status["parent"] != supervisor or not status["born"] or win.birth(status["pid"]) != status["born"]:
+        return None
+    return status["pid"], status["born"]
+
+
 def create(path, data):
     with win.private_file(path, "w+b", exclusive=True) as out:
         out.write(data)
@@ -104,7 +116,7 @@ def install(home, root, label, python, interval, key):
                                     creationflags=subprocess.CREATE_NO_WINDOW)
         deadline = time.monotonic() + 10
         while proc.poll() is None and time.monotonic() < deadline:
-            if (root / ("ready-" + record["instance"])).is_file():
+            if worker_identity(root / ("ready-" + record["instance"]), proc.pid):
                 print("Installed current-user logon watcher: " + label)
                 return
             time.sleep(0.05)
@@ -161,7 +173,11 @@ def supervise():
             return stop.exists() or win.birth(parent) != born
         if not stopped():
             watcher = Watcher(Path(record["home"]), ROOT, digest_interval=record["interval"])
-            watcher.run(managed_stop=stopped, ready=lambda: win.write_atomic(ready, str(os.getpid()).encode()))
+            def publish():
+                pid = os.getpid()
+                status = {"parent": parent, "supervisorBirth": born, "pid": pid, "born": win.birth(pid)}
+                win.write_atomic(ready, json.dumps(status).encode())
+            watcher.run(managed_stop=stopped, ready=publish)
         return
     with lease(ROOT / "supervisor.lock"):
         pid = os.getpid()
@@ -173,11 +189,11 @@ def supervise():
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as key:
                 if verify(ROOT, key) != record:
                     return
-            result = subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-            ready.unlink(missing_ok=True)
-            if result.returncode == 0:
-                return
+            subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+            # Do not unlink the readiness file on an unexpected exit: a reader
+            # might still have it open. The next worker atomically supersedes it.
+            # Only an explicit managed stop should end supervision.
             # Throttle crash restarts without extending the stop deadline.
             for _ in range(50):
                 if stop.exists():
