@@ -288,10 +288,10 @@ export function verifySignature(secret: Buffer, body: Uint8Array, header: string
 // ---- Files owned by the user -------------------------------------------------------------------
 
 /** Open a path for a bounded read of a regular file without following a symlink or blocking on a FIFO. */
-export function openRegular(file: string): { fd: number; stat: fs.Stats } | { error: "symlink" | "not a regular file" | "missing" | "unreadable" } {
+export function openRegular(file: string, source: "private" | "input"): { fd: number; stat: fs.Stats } | { error: "symlink" | "not a regular file" | "missing" | "unreadable" } {
 	let fd: number;
 	try {
-		fd = openPrivate(file, fs.constants.O_RDONLY);
+		fd = windows && source === "input" ? windows.openInput(file) : openPrivate(file, fs.constants.O_RDONLY);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return { error: code === "ELOOP" ? "symlink" : code === "ENOENT" ? "missing" : code === "ENXIO" ? "not a regular file" : "unreadable" };
@@ -320,7 +320,7 @@ const currentUid = (): number | undefined => (typeof process.getuid === "functio
  */
 export function readSecretFile(file: string, uid: number | undefined = currentUid()): { ok: true; secret: Buffer } | { ok: false; error: string } {
 	if (!file || file.length > 512 || !path.isAbsolute(file) || /[\p{Cc}\p{Cf}]/u.test(file) || (!windows && /\s/u.test(file))) return { ok: false, error: "secret file path must be an absolute path without spaces or control characters" };
-	const opened = openRegular(file);
+	const opened = openRegular(file, "private");
 	if ("error" in opened) return { ok: false, error: opened.error === "symlink" ? "secret file is a symlink; refusing to read it" : opened.error === "missing" ? "secret file does not exist" : opened.error === "unreadable" ? "secret file cannot be read" : "secret file is not a regular file" };
 	try {
 		if (!windows && uid !== undefined && opened.stat.uid !== uid) return { ok: false, error: "secret file is not owned by the user running this session" };

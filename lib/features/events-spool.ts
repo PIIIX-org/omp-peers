@@ -111,7 +111,7 @@ export function scanSpool(dir: string, uid: number | undefined = currentUid(), n
 	}
 	for (const name of names.sort()) {
 		if (entries.length >= MAX_SPOOL_FILES) break;
-		const opened = openRegular(path.join(dir, name));
+		const opened = openRegular(path.join(dir, name), "private");
 		if ("error" in opened) {
 			ignored++;
 			continue;
@@ -165,7 +165,7 @@ export function runCli(argv: string[], home: string, stdin: () => Uint8Array, ou
 	}
 	let bytes: Uint8Array;
 	if (file) {
-		const opened = openRegular(file);
+		const opened = openRegular(file, "input");
 		if ("error" in opened) {
 			out(`cannot read ${file}: ${opened.error}`);
 			return 1;

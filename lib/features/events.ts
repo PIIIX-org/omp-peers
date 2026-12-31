@@ -1171,7 +1171,7 @@ async function testEvent(host: FeatureHost, words: string[]): Promise<string> {
 	if (!source) return state.sources.length ? `error: choose --source <name> (${state.sources.map(candidate => candidate.name).join(", ")})` : "error: no sources are configured; add one with /peers events source add";
 	let bytes: Uint8Array;
 	if (opts["--file"]) {
-		const opened = openRegular(opts["--file"]);
+		const opened = openRegular(opts["--file"], "input");
 		if ("error" in opened) return `error: cannot read ${opts["--file"].slice(0, 200)}: ${opened.error}`;
 		try {
 			bytes = readBounded(opened.fd, MAX_EVENT_BYTES + 1);

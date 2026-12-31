@@ -112,6 +112,13 @@ def exercise(h):
     cli(h, "omp-peers-event.ts", {"id": "local-1", "type": "build", "summary": "ready"}, "--source", "ci")
     spool = next((h.state / "events-spool").glob("ev-*.json"))
     assert read_json(spool)["event"]["id"] == "local-1"
+    ordinary = h.root / "event 雪.json"
+    ordinary.write_text(json.dumps({"id": "local-2", "type": "build", "summary": "ready"}), encoding="utf-8")
+    assert "queued" in cli(h, "omp-peers-event.ts", None, "--source", "ci", "--file", ordinary.name)
+    assert {read_json(p)["event"]["id"] for p in spool.parent.glob("ev-*.json")} == {"local-1", "local-2"}
+    check = h.say(master, f'/peers events test --source ci --file "{ordinary.name}"')
+    assert "event: valid; id local-2" in check
+    print("PASS ordinary inherited-ACL relative Windows event input through CLI and /peers events test")
     listing = json.loads(cli(h, "omp-peers-remote.ts", envelope("list")))
     assert listing["ok"] and {row["id"] for row in listing["sessions"]} == {mid, wid}
     assert all(set(row) == {"id", "name", "busy", "paused", "inbound"} for row in listing["sessions"])

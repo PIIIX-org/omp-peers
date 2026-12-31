@@ -116,7 +116,13 @@ function windowsApi() {
 			kernel.CloseHandle(handle);
 		}
 	}
-	return { mkdir, create, check, local, birth, buffers: [user, descriptor, acl] };
+	function openInput(file: string): number {
+		const resolved = path.resolve(file);
+		local(resolved);
+		return openVerified(resolved, fs.constants.O_RDONLY, local);
+	}
+
+	return { mkdir, create, openInput, check, local, birth, buffers: [user, descriptor, acl] };
 }
 
 export const windows = process.platform === "win32" ? windowsApi() : undefined;
@@ -137,9 +143,14 @@ export function openPrivate(file: string, flags: number): number {
 		if (!(flags & fs.constants.O_CREAT) || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		windows.create(file, !!(flags & fs.constants.O_EXCL));
 	}
-	const fd = fs.openSync(file, flags & ~(fs.constants.O_CREAT | fs.constants.O_EXCL));
+	return openVerified(file, flags & ~(fs.constants.O_CREAT | fs.constants.O_EXCL), windows.check);
+}
+
+/** Both ordinary local inputs and private state require the same single-link, non-reparse file after open. */
+function openVerified(file: string, flags: number, check: (file: string) => void): number {
+	const fd = fs.openSync(file, flags);
 	try {
-		windows.check(file);
+		check(file);
 		const actual = fs.fstatSync(fd, { bigint: true }), expected = fs.lstatSync(file, { bigint: true });
 		if (!actual.isFile() || actual.nlink !== 1n || actual.dev !== expected.dev || actual.ino !== expected.ino) throw denied();
 		return fd;
