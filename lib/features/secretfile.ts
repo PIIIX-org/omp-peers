@@ -11,6 +11,7 @@
  * error messages name the path and the rule, never the content.
  */
 import * as fs from "node:fs";
+import { openPrivate, windows } from "../windows";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,7 +33,7 @@ export function readSecretFile(file: string): string {
 	if (isInside(file, PLUGIN_ROOT)) throw new Error("secret file must be outside the plugin directory");
 	let fd: number;
 	try {
-		fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+		fd = openPrivate(file, fs.constants.O_RDONLY);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ELOOP") throw new Error(`secret file ${file} is a symlink; refusing to read it`);
@@ -42,8 +43,8 @@ export function readSecretFile(file: string): string {
 	try {
 		const info = fs.fstatSync(fd);
 		if (!info.isFile()) throw new Error(`secret file ${file} is not a regular file`);
-		if (typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error(`secret file ${file} is not owned by the current user`);
-		if ((info.mode & 0o077) !== 0) throw new Error(`secret file ${file} must not be accessible to group or others (chmod 600)`);
+		if (!windows && typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error(`secret file ${file} is not owned by the current user`);
+		if (!windows && (info.mode & 0o077) !== 0) throw new Error(`secret file ${file} must not be accessible to group or others (chmod 600)`);
 		// One byte over the maximum plus a possible "\r\n" is enough to decide; never read an unbounded file.
 		if (info.size > SECRET_MAX_BYTES + 2) throw new Error(`secret file ${file} is larger than ${SECRET_MAX_BYTES} bytes`);
 		const buffer = Buffer.alloc(SECRET_MAX_BYTES + 3);

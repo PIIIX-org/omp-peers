@@ -198,7 +198,7 @@ function validateState(value: unknown): EventsState {
 	const names = new Set<string>();
 	for (const source of state.sources) {
 		const ok = source && typeof source === "object" && NAME_RE.test(source.name) && !RESERVED_SOURCES.includes(source.name) && !names.has(source.name) && (source.kind === "cli" || source.kind === "webhook") &&
-			(source.adapter === "generic" || source.adapter === "github") && (source.kind === "webhook" ? typeof source.secretFile === "string" && source.secretFile.length <= 512 && source.secretFile.startsWith("/") : source.secretFile === undefined && source.adapter === "generic") && isTime(source.createdAt);
+			(source.adapter === "generic" || source.adapter === "github") && (source.kind === "webhook" ? typeof source.secretFile === "string" && source.secretFile.length <= 512 && path.isAbsolute(source.secretFile) : source.secretFile === undefined && source.adapter === "generic") && isTime(source.createdAt);
 		if (!ok) bad("malformed source");
 		names.add(source.name);
 	}
@@ -897,6 +897,14 @@ function parseOptions(words: string[], single: string[], multi: string[], rest: 
 		const known = single.includes(flag) || multi.includes(flag) || rest.includes(flag);
 		if (!known) return { opts, multi: many, error: `unexpected "${flag.slice(0, 48)}"` };
 		if (words[i + 1] === undefined) return { opts, multi: many, error: `${flag} needs a value` };
+		if (process.platform === "win32" && (flag === "--secret-file" || flag === "--file") && words[i + 1].startsWith('"')) {
+			if (flag in opts) return { opts, multi: many, error: `${flag} given twice` };
+			const start = i + 1;
+			while (i + 1 < words.length && !words[i + 1].endsWith('"')) i++;
+			if (i + 1 === words.length) return { opts, multi: many, error: `unterminated ${flag} path` };
+			opts[flag] = words.slice(start, i + 2).join(" ").slice(1, -1);
+			continue;
+		}
 		if (rest.includes(flag)) {
 			opts[flag] = words.slice(i + 1).join(" ");
 			return { opts, multi: many };
@@ -1098,7 +1106,8 @@ async function turnOn(host: FeatureHost, words: string[]): Promise<string> {
 		const problem = spoolProblem(spoolDir(host.home));
 		if (problem) return `error: ${problem}`;
 		await update<void>(host, draft => ({ changed: !draft.cli, result: void (draft.cli = true) }));
-		return `spool reader ON: ${spoolDir(host.home)} (0700, this user only) is read every 5 s by the master; producers run omp-peers-event --source <name>; events are delivered only through routes (see /peers events routes)`;
+		const privacy = process.platform === "win32" ? "private ACL" : "0700";
+		return `spool reader ON: ${spoolDir(host.home)} (${privacy}, this user only) is read every 5 s by the master; producers run omp-peers-event --source <name>; events are delivered only through routes (see /peers events routes)`;
 	}
 	if (words[0] === "webhook" && words.length === 2) {
 		const port = /^[0-9]{1,5}$/.test(words[1]) ? Number(words[1]) : 0;
@@ -1162,7 +1171,7 @@ async function testEvent(host: FeatureHost, words: string[]): Promise<string> {
 	if (!source) return state.sources.length ? `error: choose --source <name> (${state.sources.map(candidate => candidate.name).join(", ")})` : "error: no sources are configured; add one with /peers events source add";
 	let bytes: Uint8Array;
 	if (opts["--file"]) {
-		const opened = openRegular(opts["--file"]);
+		const opened = openRegular(opts["--file"], "input");
 		if ("error" in opened) return `error: cannot read ${opts["--file"].slice(0, 200)}: ${opened.error}`;
 		try {
 			bytes = readBounded(opened.fd, MAX_EVENT_BYTES + 1);

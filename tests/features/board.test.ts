@@ -2,6 +2,7 @@
 // Copyright (c) 2026 PIIIX-org contributors
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { FEATURES } from "../../lib/features";
@@ -23,7 +24,7 @@ let now: number;
 let live: PeerView[];
 let listed: number;
 beforeEach(() => {
-	home = fs.mkdtempSync(path.join("/tmp", "opf-"));
+	home = fs.mkdtempSync(path.join(os.tmpdir(), "opf-"));
 	now = T0;
 	listed = 0;
 	live = [{ id: MASTER, name: "master" }, { id: A, name: "worker-a" }, { id: B, name: "worker-b" }];
@@ -534,15 +535,29 @@ describe("auto-prune of old finished entries", () => {
 		expect(pruneConfig(home)).toEqual({ maxEntries: 1000, pruneDays: 3650, warnings: [] });
 		for (const bad of [9, 1001, 10.5, "50", null]) {
 			putConfig({ maxEntries: bad });
-			expect(pruneConfig(home)).toEqual({ maxEntries: 200, pruneDays: 7, warnings: ["board.maxEntries must be an integer from 10 to 1000; using 200"] });
+			expect(pruneConfig(home)).toEqual({ maxEntries: 200, pruneDays: 7, warnings: ["board.maxEntries must be an integer from 10 to 1000; using 200; automatic pruning paused"] });
 		}
 		for (const bad of [-1, 3651, "7", Number.NaN]) {
 			putConfig({ pruneDays: bad });
 			expect(pruneConfig(home).pruneDays).toBe(7);
-			expect(pruneConfig(home).warnings).toEqual(["board.pruneDays must be a number from 0 (never by age) to 3650; using 7"]);
+			expect(pruneConfig(home).warnings).toEqual(["board.pruneDays must be a number from 0 (never by age) to 3650; automatic pruning paused"]);
 		}
 		fs.writeFileSync(path.join(home, ".omp", "agent", "peers.json"), "{broken");
-		expect(pruneConfig(home)).toEqual({ maxEntries: 200, pruneDays: 7, warnings: ["peers.json is not valid JSON; board prune settings use their defaults"] });
+		expect(pruneConfig(home)).toEqual({ maxEntries: 200, pruneDays: 7, warnings: ["peers.json is not valid JSON; automatic pruning paused"] });
+	});
+
+	test("an unreadable retention policy cannot drop finished work by age or to make room", async () => {
+		now = T0 + 30 * DAY;
+		putEntries(10, "done");
+		putConfig({ maxEntries: 10, pruneDays: "invalid" });
+		const before = stored().entries;
+		expect(await assignTask(master(), "worker-a", "no room")).toMatchObject({ ok: false });
+		expect(stored().entries).toEqual(before);
+		fs.writeFileSync(path.join(home, ".omp", "agent", "peers.json"), "{broken");
+		await ok(assignTask(master(), "worker-a", "fits without deleting"));
+		await ok(setStatus(master(), A, "in-progress"));
+		await recordReport(master(), done, { id: B, name: "worker-b" });
+		expect(stored().entries).toEqual(expect.arrayContaining(before));
 	});
 
 	test("a larger configured cap lets the board grow past 200 and a stored board above the old cap still loads", async () => {
@@ -561,7 +576,7 @@ describe("auto-prune of old finished entries", () => {
 
 	test("an unusable prune setting is shown by list, assign, set, a refusal and the report path instead of silently changing what is pruned", async () => {
 		putConfig({ maxEntries: 5, pruneDays: -1 });
-		const warnings = ["board.maxEntries must be an integer from 10 to 1000; using 200", "board.pruneDays must be a number from 0 (never by age) to 3650; using 7"];
+		const warnings = ["board.maxEntries must be an integer from 10 to 1000; using 200; automatic pruning paused", "board.pruneDays must be a number from 0 (never by age) to 3650; automatic pruning paused"];
 		const shown = warnings.map(w => `warning: ${w}`).join("\n");
 		expect(await run("list")).toBe([...warnings, "no board entries"].join("\n"));
 		expect(await run("assign worker-a job")).toBe(`assigned worker-a (${A}): job; recorded only: nothing was sent to that session\n${shown}`);

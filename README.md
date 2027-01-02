@@ -6,7 +6,7 @@ This repository contains the OMP extension and the optional Python peer watcher.
 
 ## Install
 
-Requires OMP 18.18.1 or newer on macOS or Linux, plus npm for installation. The extension uses Unix-domain sockets and OMP's native `FileLock` library; Windows is unsupported. OMP supplies the TypeScript runtime and host APIs. No build step is required. The optional watcher requires Python 3.
+Use OMP 18.18.1 and npm. OMP supplies the TypeScript runtime and native locking library; there is no build step. The optional watcher needs Python. The commands below run in a POSIX shell or native PowerShell (use `npm.cmd` if your PowerShell policy blocks npm's script shim).
 
 ```sh
 git clone https://github.com/PIIIX-org/omp-peers.git
@@ -14,6 +14,8 @@ cd omp-peers
 npm ci --omit=dev --ignore-scripts
 omp plugin link .
 ```
+
+On Windows use native x64 OMP and Bun, not WSL. Keep your profile and plugin on a local NTFS drive. Run as your normal account. Use `omp plugin link .` from the checkout; if linking is denied, enable per-user Developer Mode where permitted or use the single-session `--extension` form below. Do not elevate the host or broaden ACLs to fix a permission error. The Windows CI target is the locked published OMP 18.18.1 host on Bun 1.4.4; other runtime and architecture combinations are not verified.
 
 Start new OMP sessions after linking. For a one-session trial without installing:
 
@@ -55,7 +57,7 @@ Kernel-backed locks permit one plugin writer per logical session and one master.
 
 If a legacy peer overwrites a live upgraded master's claim, the displaced peer drops its kernel lock on the next five-second refresh without deleting the legacy claim. Other upgraded peers can claim after the legacy master releases; a displaced `--restore` session retries automatically. This recovery also applies when restoration is disabled, but does not make concurrent legacy claims safe.
 
-The extension stores names, restore preferences and, per session, whether its last run ended cleanly and was working for the master (two booleans the pause restart rule reads) under `~/.omp/agent/peer-sessions` (`0700` directory, `0600` files), with lock/registry files under `~/.omp/run/peers`. Preserve this metadata when moving a saved session to another home. Do not publish it. The first upgrade changes the old process-only peer ID once; new peers still discover legacy six-hex IDs. Restart upgraded sessions to obtain stable addresses. Deleting a session's metadata forgets its restore preference and fallback name, but its session-derived ID stays the same.
+The extension stores names, restore preferences and, per session, whether its last run ended cleanly and was working for the master (two booleans the pause restart rule reads) under `~/.omp/agent/peer-sessions` (private directory and files), with lock/registry files under `~/.omp/run/peers`. Preserve this metadata when moving a saved session to another home. Do not publish it. The first upgrade changes the old process-only peer ID once; Unix peers still discover legacy six-hex IDs. Restart upgraded sessions to obtain stable addresses. Deleting a session's metadata forgets its restore preference and fallback name, but its session-derived ID stays the same.
 
 One plugin process serves one logical session at a time. When a host runs several sessions in one process (for example ACP, where each session has its own session manager), the first bound session owns the process's peer identity, server and master claim. Refreshes and events from other sessions in that process are ignored: they do not rebind, tear down or swap the claim, and `/peers` commands from them act on the pinned session. Run one process per session to peer several. OMP's own `/new`, `/resume` and `/fork` mutate the pinned session's manager in place and emit `session_switch`, which still moves the process to the new logical session and releases the old master claim. A `session_switch` from any other session's manager is ignored too. When the pinned session shuts down, the process unpins.
 
@@ -219,7 +221,11 @@ These overrides live in memory and do not save configuration files. The extensio
 
 ## Local trust and privacy
 
-The trust boundary is the OS account. Peers share `~/.omp/run/peers` with a `0700` directory and `0600` sockets/registry files. The extension checks master identity for control requests, but a process running as the same OS user can read the registry, claim that identity, or alter the files. This is coordination between trusted local processes, not an authentication boundary against same-user malware.
+The trust boundary is the OS account. Unix peers share `~/.omp/run/peers` with a `0700` directory and `0600` sockets/registry files. The extension checks master identity for control requests, but a process running as the same OS user can read the registry, claim that identity, or alter the files. This is coordination between trusted local processes, not an authentication boundary against same-user malware.
+
+On Windows the registry is under `%USERPROFILE%\.omp\run\peers`. Local named pipes reject remote clients, allow only the current token user and check the server's user before sending. Each endpoint includes a random instance ID. Discovery checks process creation time as well as PID. The registry, session records, feature state and watcher use owner-only Windows ACLs in place of the Unix modes in this guide. A shared directory, UNC path, junction, alternate data stream or multiply linked file is not a private state location. Keep existing files backed up; do not point the plugin at another user's registry.
+
+For file-backed credentials, use an absolute local path outside the checkout, owned by your SID with one access grant to that SID (for example, a file created inside the plugin's private state directory). Double-quote Windows paths containing spaces in `/peers discord set` and `/peers events source add ... --secret-file`. Invoke the event producer with `bun scripts/omp-peers-event.ts --source <name>`. Optional multi-host commands use native `ssh.exe` from an absolute PATH directory; configure OpenSSH and verify host keys separately. Never paste a credential into a command.
 
 Registry files expose session names, working directories, models, session IDs, and busy/context metadata. Tail requests can expose transcript text. The plugin sends no telemetry itself; model turns and OMP's own services follow your OMP configuration.
 
@@ -246,6 +252,8 @@ The watcher keeps running without OMP or a master. It queues metadata-only turn-
 
 The watcher deduplicates by stable session and event IDs, keeps a version-1-compatible outbox across restarts, and excludes the current master's events to prevent feedback. It suppresses an empty notice only after an acknowledged explicit report for the same logical session, agent-loop turn and current master destination. Initial idle peers, replacement-process initial idle states and departures do not count as completions. It reads peer registry, plugin notification metadata and selected legacy lifecycle-log metadata, never session transcripts. State lives under `$HOME/.omp-peer-watch` with a `0700` directory and `0600` files; state and logs still contain private session metadata. Only one watcher may use a runtime directory.
 
+On Windows, run `py -3 tools/watch.py` in PowerShell and stop with Ctrl+C. For optional per-user startup, use `py -3 tools/install_watcher.py install`; remove it with `py -3 tools/install_watcher.py uninstall`. See [Windows watcher lifecycle](docs/watcher.md#windows-logon) before installing.
+
 For macOS startup independent of OMP:
 
 ```sh
@@ -260,7 +268,7 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) for the protected branch, CI, independ
 
 Keep patches scoped and verify them with isolated OMP sessions. Use a temporary OS home when testing so you cannot send control requests to your real sessions. Do not commit credentials, transcripts, registry snapshots, watcher state, or logs. Preserve PR history with merge commits; squash/rebase merges and force pushes are not accepted.
 
-Run the integration smoke from this checkout:
+Run the integration smoke from this checkout on Unix. On Windows use `bun test tests/windows_native.test.ts`, `python tests/windows_smoke.py` and `python tests/routing_smoke.py` after `npm ci --ignore-scripts`. The logon registration test is confined to the disposable GitHub-hosted Windows runner.
 
 ```sh
 python3 tests/smoke.py

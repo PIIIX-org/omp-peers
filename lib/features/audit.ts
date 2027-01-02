@@ -12,6 +12,7 @@
  * fixed vocabulary. The actor is a sender CLAIM (`from` on the request); it is never authenticated.
  */
 import * as fs from "node:fs";
+import { openPrivate, windows } from "../windows";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { FeatureHost } from "./host";
@@ -329,7 +330,7 @@ export function loadSettings(home: string): AuditSettings {
 	const settings: AuditSettings = { maxBytes: DEFAULT_MAX_BYTES, maxAgeDays: DEFAULT_MAX_AGE_DAYS, warnings: [] };
 	let text: string;
 	try {
-		text = readRegularFile(peersConfigFile(home));
+		text = readRegularFile(peersConfigFile(home), "config");
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "NOT_REGULAR") settings.warnings.push("peers.json is not a regular file; audit limits use their defaults");
@@ -405,7 +406,7 @@ function openChecked(file: string, flags: number): number {
 	let fd: number;
 	try {
 		// O_NONBLOCK: opening a FIFO planted at this path must not hang; the type check below then refuses it before any I/O.
-		fd = fs.openSync(file, flags | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+		fd = openPrivate(file, flags);
 	} catch (error) {
 		if (errno(error) === "ELOOP") throw new AuditError(`${name} is a symlink; refusing to use it`);
 		throw error;
@@ -414,8 +415,8 @@ function openChecked(file: string, flags: number): number {
 		const info = fs.fstatSync(fd);
 		if (!info.isFile()) throw new AuditError(`${name} is not a regular file; refusing to use it`);
 		if (info.nlink !== 1) throw new AuditError(`${name} has several hard links; refusing to use it`);
-		if (typeof process.getuid === "function" && info.uid !== process.getuid()) throw new AuditError(`${name} is owned by another user; refusing to use it`);
-		if (info.mode & 0o077) throw new AuditError(`${name} is accessible to group or others; chmod 600 it or delete it`);
+		if (!windows && typeof process.getuid === "function" && info.uid !== process.getuid()) throw new AuditError(`${name} is owned by another user; refusing to use it`);
+		if (!windows && info.mode & 0o077) throw new AuditError(`${name} is accessible to group or others; chmod 600 it or delete it`);
 	} catch (error) {
 		fs.closeSync(fd);
 		throw error;
@@ -453,7 +454,7 @@ function readLines(file: string): string[] | undefined {
 function replaceFile(file: string, content: string): void {
 	const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
-		const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+		const fd = openPrivate(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL);
 		try {
 			fs.writeFileSync(fd, content);
 			fs.fsyncSync(fd);

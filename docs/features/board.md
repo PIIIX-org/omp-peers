@@ -62,6 +62,6 @@ The board keeps itself small. Every write (`assign`, `set`, or an accepted repor
 { "board": { "maxEntries": 300, "pruneDays": 14 } }
 ```
 
-An unusable value falls back to its default (200 / 7) and is never silent: `list`, `assign` and `set` (also when refused) print a `warning:` line naming the setting, and a report that is recorded shows it as a notification in the receiving session. Pruned entries are gone; `clear` still removes any entry by hand.
+A missing file or setting uses the defaults. If `peers.json` cannot be read safely, is malformed, or specifies invalid pruning settings, **automatic pruning pauses**. `list`, `assign` and `set` show a warning, and a report notifies the receiving session. Updates can still fit under the entry cap (200 if the cap is unavailable), but a new session cannot evict existing work. Fix the settings to resume pruning. `clear` still removes an entry by hand.
 
 Limits: a report is recorded by the session that receives it, so a report sent to a session with inbound requests refused is not recorded.

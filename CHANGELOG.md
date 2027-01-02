@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Native Windows
+
+- Add same-account named pipes, owner-only Windows storage, native executable and lock handling, and an optional foreground or per-user logon watcher. The Windows integration job exercises the published host alongside Linux and macOS checks.
+
 ### Board pruning
 
 - The task board now prunes itself on writes: `done` entries (and `unknown` entries of sessions that are not running) older than `board.pruneDays` (default 7) are dropped, and at `board.maxEntries` (default 200, 10-1000) the oldest such entries make room for a new session. Entries with owed work (`assigned`, `in-progress`, `blocked`, `waiting`, `decision`) and running sessions' unknown entries are never dropped; read-only commands never prune.

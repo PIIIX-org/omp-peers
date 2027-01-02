@@ -31,6 +31,7 @@ class ScriptedGateway(BaseHTTPRequestHandler):
         text = last["content"] if isinstance(last["content"], str) else "".join(p.get("text", "") for p in last["content"])
         user = last["role"] == "user"
         if user and "HOLD-OPEN" in text:
+            self.server.holding.set()
             self.server.release.wait(timeout=150)
         if user and "FAIL-TURN" in text:
             payload = json.dumps({"error": {"message": "scripted failure", "type": "invalid_request_error"}}).encode()
@@ -66,6 +67,7 @@ def run(h):
     # A held request must not block the master's own requests: serve each one on its own thread.
     h.gateway.__class__ = type("ThreadedGateway", (socketserver.ThreadingMixIn, HTTPServer), {"daemon_threads": True})
     h.gateway.RequestHandlerClass = ScriptedGateway
+    h.gateway.holding = threading.Event()
     h.gateway.release = threading.Event()
     requests = h.gateway.requests
     models = h.agent / "models.yml"
@@ -155,6 +157,10 @@ def run(h):
         other_frames, other_requests = len(other.frames), len(requests)
         worker_start = len(worker.frames)
         worker.call("prompt", message="HOLD-OPEN please")
+        # The RPC may acknowledge enqueue before agent_start reaches the reader.
+        # Neither a busy row nor a watchdog entry proves this particular turn began.
+        assert h.gateway.holding.wait(timeout=15), "held request never reached the loopback gateway"
+        wait_for(lambda: any(f.get("type") == "agent_start" for f in worker.frames[worker_start:]))
         wait_for(lambda: h.row(worker)["busy"] is True)
         # The busy clock starts when the master first observes the session busy: wait for that, then move every clock past the
         # one-minute threshold together (registry rows are stamped by each peer's own clock).

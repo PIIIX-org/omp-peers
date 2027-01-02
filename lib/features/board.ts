@@ -11,6 +11,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { windows } from "../windows";
 import type { Report } from "../reports";
 import { stablePeerId } from "../identity";
 import type { FeatureHost, PeerView } from "./host";
@@ -104,7 +105,7 @@ export function staleConfig(home: string): StaleConfig {
 	const file = path.join(home, ".omp", "agent", "peers.json");
 	let text: string;
 	try {
-		text = readRegularFile(file);
+		text = readRegularFile(file, "config");
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return { hours: DEFAULT_STALE_HOURS };
@@ -128,7 +129,7 @@ export function staleConfig(home: string): StaleConfig {
 export interface PruneConfig {
 	maxEntries: number;
 	pruneDays: number;
-	/** Unusable configured values, each naming the default that applies. */
+	/** Any warning suspends automatic deletion until the retention policy is usable. */
 	warnings: string[];
 }
 
@@ -137,24 +138,32 @@ export function pruneConfig(home: string): PruneConfig {
 	const config: PruneConfig = { maxEntries: DEFAULT_MAX_ENTRIES, pruneDays: DEFAULT_PRUNE_DAYS, warnings: [] };
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readRegularFile(path.join(home, ".omp", "agent", "peers.json")));
+		parsed = JSON.parse(readRegularFile(path.join(home, ".omp", "agent", "peers.json"), "config"));
 	} catch (error) {
 		const code = error instanceof Error && "code" in error ? String(error.code) : "";
-		if (code && code !== "ENOENT") config.warnings.push(`peers.json could not be read; board prune settings use their defaults`);
-		else if (!code) config.warnings.push("peers.json is not valid JSON; board prune settings use their defaults");
+		if (code && code !== "ENOENT") config.warnings.push(`peers.json could not be read; automatic pruning paused`);
+		else if (!code) config.warnings.push("peers.json is not valid JSON; automatic pruning paused");
 		return config;
 	}
-	const board = typeof parsed === "object" && parsed !== null && "board" in parsed ? parsed.board : undefined;
-	if (typeof board !== "object" || board === null) return config;
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		config.warnings.push("peers.json must be an object; automatic pruning paused");
+		return config;
+	}
+	if (!("board" in parsed)) return config;
+	const board = parsed.board;
+	if (typeof board !== "object" || board === null || Array.isArray(board)) {
+		config.warnings.push("peers.json board must be an object; automatic pruning paused");
+		return config;
+	}
 	if ("maxEntries" in board) {
 		const value = board.maxEntries;
 		if (typeof value === "number" && Number.isInteger(value) && value >= MIN_MAX_ENTRIES && value <= HARD_MAX_ENTRIES) config.maxEntries = value;
-		else config.warnings.push(`board.maxEntries must be an integer from ${MIN_MAX_ENTRIES} to ${HARD_MAX_ENTRIES}; using ${DEFAULT_MAX_ENTRIES}`);
+		else config.warnings.push(`board.maxEntries must be an integer from ${MIN_MAX_ENTRIES} to ${HARD_MAX_ENTRIES}; using ${DEFAULT_MAX_ENTRIES}; automatic pruning paused`);
 	}
 	if ("pruneDays" in board) {
 		const value = board.pruneDays;
 		if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= MAX_PRUNE_DAYS) config.pruneDays = value;
-		else config.warnings.push(`board.pruneDays must be a number from 0 (never by age) to ${MAX_PRUNE_DAYS}; using ${DEFAULT_PRUNE_DAYS}`);
+		else config.warnings.push(`board.pruneDays must be a number from 0 (never by age) to ${MAX_PRUNE_DAYS}; automatic pruning paused`);
 	}
 	return config;
 }
@@ -245,7 +254,7 @@ function resolve(spec: string, live: PeerView[], entries: BoardEntry[]): Resolve
 
 // ---- Operations --------------------------------------------------------------------------------
 
-export type BoardResult = { ok: true; entry: BoardEntry; /** Old finished entries dropped by this write. */ pruned?: number; /** Unusable board.maxEntries/pruneDays values the defaults replaced. */ warnings?: string[] } | { ok: false; error: string; warnings?: string[] };
+export type BoardResult = { ok: true; entry: BoardEntry; /** Old finished entries dropped by this write. */ pruned?: number; /** Why automatic pruning was paused. */ warnings?: string[] } | { ok: false; error: string; warnings?: string[] };
 
 function upsert(entries: BoardEntry[], entry: BoardEntry): BoardEntry[] {
 	return entries.some(e => e.session === entry.session) ? entries.map(e => (e.session === entry.session ? entry : e)) : [...entries, entry];
@@ -258,14 +267,17 @@ function upsert(entries: BoardEntry[], entry: BoardEntry): BoardEntry[] {
 function runningSessions(home: string): ReadonlySet<string> | undefined {
 	try {
 		const root = path.join(home, ".omp", "run", "peers");
+		windows?.check(root, true);
 		const running = new Set<string>();
 		for (const file of fs.readdirSync(root)) {
 			const id = file.endsWith(".json") ? file.slice(0, -5) : "";
 			if (!PEER_ID_RE.test(id)) continue;
-			const info = JSON.parse(readRegularFile(path.join(root, file))) as { id?: unknown; pid?: unknown; sessionId?: unknown };
+			const info = JSON.parse(readRegularFile(path.join(root, file))) as { id?: unknown; pid?: unknown; birth?: unknown; sessionId?: unknown };
 			if (!info || info.id !== id || typeof info.pid !== "number" || !Number.isInteger(info.pid) || info.pid <= 0 || info.pid > 2_147_483_647 ||
 				(info.sessionId !== undefined && typeof info.sessionId !== "string")) return undefined;
-			try {
+			if (windows) {
+				if (!info.birth || windows.birth(info.pid) !== info.birth) continue;
+			} else try {
 				process.kill(info.pid, 0);
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code;
@@ -282,7 +294,9 @@ function runningSessions(home: string): ReadonlySet<string> | undefined {
 }
 
 /** The entries that remain after pruning for a write to `incoming`, and how many were dropped. */
-function pruned(entries: BoardEntry[], config: PruneConfig, incoming: string, now: number, running: ReadonlySet<string> | undefined): { entries: BoardEntry[]; dropped: number } {
+function pruned(entries: BoardEntry[], config: PruneConfig, incoming: string, now: number, home: string): { entries: BoardEntry[]; dropped: number } {
+	if (config.warnings.length) return { entries, dropped: 0 };
+	const running = runningSessions(home);
 	const drop = new Set(pruneCandidates(entries, { now, running, maxEntries: config.maxEntries, pruneDays: config.pruneDays, incoming }));
 	return { entries: drop.size ? entries.filter(entry => !drop.has(entry)) : entries, dropped: drop.size };
 }
@@ -305,8 +319,7 @@ export async function assignTask(host: FeatureHost, spec: string, rawTask: strin
 	const config = pruneConfig(host.home);
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
-		const running = runningSessions(host.home);
-		const kept = pruned(current.entries, config, id, updatedAt, running);
+		const kept = pruned(current.entries, config, id, updatedAt, host.home);
 		if (!existing && kept.entries.length >= config.maxEntries) return { result: { ok: false, error: fullMessage(config.maxEntries), ...withWarnings(config) } };
 		const entry: BoardEntry = { session: id, name: name || existing?.name || "", task: text, status: "assigned", source: "assignment", updatedAt, updatedBy };
 		return { state: { version: 1, entries: upsert(kept.entries, entry) }, result: { ok: true, entry, ...(kept.dropped ? { pruned: kept.dropped } : {}), ...withWarnings(config) } };
@@ -335,8 +348,7 @@ export async function setStatus(host: FeatureHost, spec: string, status: string,
 	return updateState<BoardState, BoardResult>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === id);
 		if (!existing) return { result: { ok: false, error: `no board entry for ${id}; assign it a task first` } };
-		const running = runningSessions(host.home);
-		const kept = pruned(current.entries, config, id, updatedAt, running);
+		const kept = pruned(current.entries, config, id, updatedAt, host.home);
 		const entry: BoardEntry = { ...existing, name: liveName || existing.name, status: next as BoardStatus, source: "assignment", updatedAt, updatedBy: self.id };
 		// A note describes one status; a new status starts without the previous note.
 		if (note) entry.note = note;
@@ -373,8 +385,7 @@ export async function recordReport(host: FeatureHost, report: Report, from: { id
 	for (const warning of config.warnings) host.notify(`board: ${warning}`);
 	await updateState<BoardState, void>(boardFile(host.home), emptyState, validateState, current => {
 		const existing = current.entries.find(e => e.session === from.id);
-		const running = runningSessions(host.home);
-		const kept = pruned(current.entries, config, from.id, updatedAt, running);
+		const kept = pruned(current.entries, config, from.id, updatedAt, host.home);
 		if (!existing && kept.entries.length >= config.maxEntries) throw new Error(`${fullMessage(config.maxEntries)}; report from ${from.id} not recorded`);
 		const entry: BoardEntry = {
 			session: from.id,

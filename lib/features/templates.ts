@@ -435,7 +435,7 @@ async function command(args: string[], host: FeatureHost): Promise<string> {
 					return [
 						...await configLines(host, name, template),
 						"nothing was started or changed. To start a new session and see this plan there, run in a NEW terminal:",
-						`  OMP_PEERS_TEMPLATE=${name} omp`,
+						process.platform === "win32" ? `  $env:OMP_PEERS_TEMPLATE='${name}'; omp` : `  OMP_PEERS_TEMPLATE=${name} omp`,
 						`That session only shows the plan; nothing is applied until you type /peers templates apply ${name} --yes in it. (The variable is inherited by programs started from that session, so a program it launches shows its plan too and likewise changes nothing.)`,
 						"Applying adds each rule and joins each group, and switches the model unless the session already runs the selected one; availability is checked again there.",
 					].join("\n");

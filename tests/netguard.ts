@@ -46,6 +46,12 @@ const SELF = import.meta.path;
 
 const NETWORK_PROGRAMS = new Set(["ssh", "scp", "sftp", "rsync", "curl", "wget", "nc", "ncat", "telnet", "git"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const windows = process.platform === "win32";
+const programName = (file: string) => windows ? path.basename(file).toLowerCase().replace(/\.(exe|com|cmd|bat|ps1)$/, "") : path.basename(file);
+
+function localPath(file: string): void {
+	if (windows && /^[\\/]{2}/.test(file) && !/^\\\\\.\\pipe\\[\w.-]+$/i.test(file)) refuse("network guard: refused remote Windows path");
+}
 /** `bun <subcommand>` forms that do not run a script and so take no `--preload`. */
 const BUN_SUBCOMMANDS = new Set(["test", "install", "i", "add", "remove", "rm", "update", "upgrade", "pm", "x", "bunx", "build", "create", "init", "link", "unlink", "publish", "outdated", "audit", "patch", "pack", "completions", "help", "repl"]);
 
@@ -81,7 +87,7 @@ function field(options: object, key: string): unknown {
 function checkOptions(options: unknown, api: "socket" | "http"): void {
 	if (typeof options !== "object" || options === null) return;
 	const unixSocket = api === "http" ? field(options, "socketPath") : (field(options, "path") ?? field(options, "unix"));
-	if (typeof unixSocket === "string") return;
+	if (typeof unixSocket === "string") return localPath(unixSocket);
 	const hostname = field(options, "hostname");
 	const host = field(options, "host");
 	check(typeof hostname === "string" ? hostname : typeof host === "string" ? host : undefined, field(options, "port"));
@@ -97,9 +103,12 @@ function realPath(candidate: string): string | undefined {
 }
 
 function resolveProgram(program: string, cwd: string, searchPath: string | undefined): string | undefined {
-	if (program.includes("/")) return realPath(path.resolve(cwd, program));
+	localPath(program);
+	if (program.includes("/") || (windows && program.includes("\\"))) return realPath(path.resolve(cwd, program));
 	for (const dir of (searchPath ?? "").split(path.delimiter)) {
-		const found = realPath(path.resolve(cwd, dir || ".", program));
+		if (windows && /^[\\/]{2}/.test(dir)) continue;
+		const candidate = path.resolve(cwd, dir || ".", program);
+		const found = realPath(candidate) ?? (windows ? realPath(`${candidate}.exe`) : undefined);
 		if (found) return found;
 	}
 	return undefined;
@@ -112,15 +121,22 @@ function isFixtureProgram(resolved: string | undefined): boolean {
 
 function checkProgram(program: string, cwd: string, searchPath: string | undefined): void {
 	const resolved = resolveProgram(program, cwd, searchPath);
-	const names = [path.basename(program), ...(resolved ? [path.basename(resolved)] : [])];
+	const names = [programName(program), ...(resolved ? [programName(resolved)] : [])];
 	const network = names.find(name => NETWORK_PROGRAMS.has(name));
-	if (network !== undefined && !isFixtureProgram(resolved)) refuse(`network guard: refused network program ${network} (${program})`);
+	if (network !== undefined && (windows || !isFixtureProgram(resolved))) refuse(`network guard: refused network program ${network} (${program})`);
 }
 
 const SHELL_WORD = new RegExp(`(?:^|[\\s;&|()<>\`$'"])((?:[^\\s;&|()<>\`'"]*/)?(?:${[...NETWORK_PROGRAMS].join("|")}))(?=$|[\\s;&|()<>\`'"])`, "g");
 
 /** `sh -c "<script>"`: refuse when the script names a network program as a command word. */
 function checkShellScript(cmd: string[], cwd: string, searchPath: string | undefined): void {
+	if (windows) {
+		const script = cmd.slice(1).join(" ");
+		if (/\b(?:invoke-webrequest|invoke-restmethod|iwr|irm|start-bitstransfer|encodedcommand)\b/i.test(script)) refuse("network guard: refused network program in Windows shell");
+		for (const word of script.split(/[\s;&|()<>'"`$=]+/)) {
+			if (NETWORK_PROGRAMS.has(programName(word))) checkProgram(word, cwd, searchPath);
+		}
+	}
 	const flag = cmd.findIndex((arg, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(arg));
 	const script = flag >= 0 ? cmd[flag + 1] : undefined;
 	if (typeof script !== "string") return;
@@ -158,8 +174,9 @@ function guardSpawn(args: unknown[]): unknown[] {
 	if (call === undefined) return args;
 	const [program, ...rest] = call.cmd;
 	checkProgram(program, call.cwd, call.searchPath);
-	if (SHELLS.has(path.basename(program))) checkShellScript(call.cmd, call.cwd, call.searchPath);
-	const isBun = program === process.execPath || path.basename(program) === path.basename(process.execPath);
+	const name = programName(program);
+	if (SHELLS.has(name) || (windows && ["cmd", "powershell", "pwsh"].includes(name))) checkShellScript(call.cmd, call.cwd, call.searchPath);
+	const isBun = program === process.execPath || name === programName(process.execPath);
 	const takesScript = rest.length > 0 && !BUN_SUBCOMMANDS.has(rest[0]) && !/^(-v|--version|-h|--help|--revision)$/.test(rest[0]);
 	const preloaded = rest.some(arg => arg === "--preload" || arg === "-r" || arg === "--require" || arg.startsWith("--preload=") || arg.startsWith("--require="));
 	if (isBun && takesScript && !preloaded) return call.withCmd([program, "--preload", SELF, ...rest]);
@@ -210,7 +227,7 @@ function install(): void {
 		const first = args[0];
 		if (typeof first === "object" && first !== null) checkOptions(first, "socket");
 		else if (typeof first === "number" || (typeof first === "string" && /^\d+$/.test(first))) check(typeof args[1] === "string" ? args[1] : undefined, first);
-		// any other string is a unix socket path
+		else if (typeof first === "string") localPath(first);
 	};
 	const wrap = (target: object, name: string): void => {
 		const real: unknown = Reflect.get(target, name);
